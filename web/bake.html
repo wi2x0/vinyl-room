@@ -8,6 +8,7 @@
 //   lamp.png  the globe lamp      glow.png  the hidden strip behind the sideboard (tinted by the album)
 //   window.png  light through a window plus the dim room      mask.png  which pixels are sleeve / record / wall
 // Open with ?w=1920&spp=600 while VinylRoom.exe runs with --serve --bake.
+// Then once more with ?w=1920&spp=600&bare&region=0,.22,.39,.76&save for bare.png: the wall with the sleeve taken away.
 import { COMMON } from './scene.js';
 const Q = new URLSearchParams(location.search);
 const W = +(Q.get('w') || 960), H = Math.round(W * 9 / 16), SPP = +(Q.get('spp') || 64), TILES = +(Q.get('tiles') || 6);
@@ -23,6 +24,7 @@ precision highp float; precision highp int;
 layout(location=0) out vec4 oLamp; layout(location=1) out vec4 oGlow; layout(location=2) out vec4 oWin; layout(location=3) out vec4 oMask;
 uniform vec2 uRes; uniform int uSeed;
 ${COMMON}
+${Q.has('bare') ? '#define BARE' : ''}
 #define PI 3.14159265
 #define ZERO min(uSeed, 0)
 
@@ -76,7 +78,9 @@ vec2 map(vec3 p) {
   b = sdBox(p - vec3(-46., 16., 6.5), vec3(16., 16., 8.), 0.);
   if (b > 1.5) d.x = min(d.x, b); else {
     vec3 r = p - SLV_O; vec3 l = vec3(r.x, dot(r, SLV_U) - SLV_H, dot(r, SLV_N));
+#ifndef BARE
     d = U(d, sdBox(l, vec3(SLV_H, SLV_H, .16), .05), l.z > .1 ? 4. : 5.);
+#endif
     d = U(d, sdBox(p - vec3(-46., .95, 10.6), vec3(11., .95, 2.7), .35), 6.);
   }
   // lamp stand (the globe itself is an exact sphere)
@@ -295,6 +299,20 @@ if (Q.has('save')) {
   if (saved && (saved.w !== W || saved.h !== H)) { say('a region needs the same size as the saved plates'); throw 0; }
   const EDGE = 14, share = (x, y) => Math.min(1, Math.max(0, Math.min(x - RX0, RX1 - 1 - x, RY0 ? y - RY0 : 1e4, RY1 - 1 - y) / EDGE));     // y up
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  if (Q.has('bare')) {                                          // half size, the three lights side by side
+    const w2 = (RX1 - RX0) >> 1, h2 = (RY1 - RY0) >> 1, im = new ImageData(w2 * 3, h2), f = new Float32Array(w2 * h2 * 16);
+    for (let i = 0; i < 3; i++) {
+      gl.readBuffer(ALL[i]); gl.readPixels(RX0, RY0, w2 * 2, h2 * 2, gl.RGBA, gl.FLOAT, f); const n = f[3];
+      for (let y = 0; y < h2; y++) for (let x = 0; x < w2; x++) {
+        const o = ((h2 - 1 - y) * w2 * 3 + i * w2 + x) * 4, a = (y * 2 * w2 * 2 + x * 2) * 4, b = a + w2 * 8;
+        for (let c = 0; c < 3; c++) im.data[o + c] = Math.round(Math.pow(Math.min(1, (f[a + c] + f[a + 4 + c] + f[b + c] + f[b + 4 + c]) / 4 / n / saved[names[i]]), 1 / 2.2) * 255);
+        im.data[o + 3] = 255;
+      }
+    }
+    const c2 = new OffscreenCanvas(w2 * 3, h2); c2.getContext('2d').putImageData(im, 0, 0); meta.bare = [RX0 / W, RY0 / H, w2 * 2 / W, h2 * 2 / H];
+    const r = await fetch('/bake/bare.png', { method: 'POST', body: await c2.convertToBlob({ type: 'image/png' }) }); if (!r.ok) { say('save failed ' + r.status); throw 0; }
+    await fetch('/bake/meta.json', { method: 'POST', body: JSON.stringify(meta) }); say('done ' + JSON.stringify(meta)); throw 0;
+  }
   for (let i = 0; i < 4; i++) {
     say('saving ' + names[i]);
     const f = new Float32Array(W * H * 4); gl.readBuffer(ALL[i]); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, f);

@@ -38,6 +38,33 @@ export function drawLabel(pal, now) {
   g.font = `600 21px ${SANS}`; g.fillText('SIDE A', 118, 246); g.fillText('33\u2153', 398, 246); g.font = `500 17px ${SANS}`; g.globalAlpha = .6; g.fillText('VINYL ROOM', 256, 420); return c;
 }
 
+// The back of the sleeve: what is playing, and how far along it is.
+const isRTL = s => /\p{Script=Arabic}|\p{Script=Hebrew}/u.test(s), clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+export function drawBack(pal, now, cover, at, length) {
+  const c = make(640), g = c.getContext('2d'), M = 44, W = 640 - 2 * M, rtl = isRTL(now.title || ''), ink = '#241a14';
+  const L = pal.main[0] * .3 + pal.main[1] * .59 + pal.main[2] * .11, tint = `rgb(${pal.main.map(v => Math.round(L > 130 ? v * 130 / L : v))})`;
+  g.fillStyle = '#e4d8c0'; g.fillRect(0, 0, 640, 640); g.fillStyle = tint; g.fillRect(0, 0, 640, 18);
+  g.imageSmoothingQuality = 'high'; g.drawImage(cover, rtl ? 640 - M - 168 : M, 58, 168, 168); g.fillStyle = ink;
+  const x = rtl ? 640 - M : M, side = rtl ? 640 - M - 192 : M + 192;
+  const line = (s, px, y, weight, font, alpha, at = x, w = W) => {
+    g.direction = isRTL(s) ? 'rtl' : 'ltr'; g.textAlign = rtl ? 'right' : 'left'; g.globalAlpha = alpha;
+    do g.font = `${weight} ${px}px ${font}`; while (g.measureText(s).width > w && --px > 22);
+    while (s.length > 3 && g.measureText(s).width > w) s = s.slice(0, -2).trimEnd() + '\u2026'; g.fillText(s, at, y);
+  };
+  line('SIDE A', 22, 80, 600, SANS, .9, side, W - 192); line('33\u2153 RPM', 22, 110, 500, SANS, .6, side, W - 192); line(now.album || '', 27, 220, 400, SERIF, .85, side, W - 192);
+  g.globalAlpha = .35; g.fillRect(M, 262, W, 2);
+  let rows, px = 66, fits; do {                                      // as large as it goes: two rows, or three small ones
+    px -= 2; g.font = `400 ${px}px ${SERIF}`; rows = [''];
+    for (const w of (now.title || 'Vinyl Room').split(/\s+/)) { const k = rows.length - 1, t = rows[k] ? rows[k] + ' ' + w : w; if (rows[k] && g.measureText(t).width > W) rows.push(w); else rows[k] = t; }
+    fits = rows.length <= (px > 46 ? 2 : 3) && rows.every(r => g.measureText(r).width <= W);
+  } while (!fits && px > 30);
+  if (rows.length > 3) rows = [rows[0], rows[1], rows.slice(2).join(' ')];
+  const gap = px * 1.1; rows.forEach((r, i) => line(r, px, 280 + px + i * gap, 400, SERIF, 1)); line(now.artist || '', 32, 280 + px + (rows.length - 1) * gap + 54, 500, SANS, .75);
+  const p = length > 0 ? Math.min(1, at / length) : 0; g.globalAlpha = .25; g.fillRect(M, 556, W, 5); g.globalAlpha = 1; g.fillStyle = tint; g.fillRect(M, 556, W * p, 5); g.beginPath(); g.arc(M + W * p, 558.5, 10, 0, 7); g.fill();
+  g.fillStyle = ink; g.globalAlpha = .75; g.direction = 'ltr'; g.font = `500 24px ${SANS}`; g.textAlign = 'left'; g.fillText(clock(at), M, 604); if (length > 0) { g.textAlign = 'right'; g.fillText(clock(length), 640 - M, 604); }
+  g.globalAlpha = 1; return c;
+}
+
 export function drawFallbackCover(title, artist = '') {
   let h = 7; for (const ch of title + artist) h = (h * 31 + ch.codePointAt(0)) >>> 0; const rnd = () => ((h = (h * 1664525 + 1013904223) >>> 0) / 4294967296);
   const sets = [['#e9d9bd', '#c8452b', '#1f2a33', '#e39a3b'], ['#17313a', '#e6a34a', '#e9dcc3', '#b5452f'], ['#d9c7a6', '#2f5d56', '#d8662f', '#20201e'], ['#2a1f2b', '#d96a4a', '#efd9b4', '#6c7f86']], p = sets[Math.floor(rnd() * 4)];

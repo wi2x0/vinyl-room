@@ -3,7 +3,7 @@
 // cover on the sleeve, spin the record, move the tonearm, and write the lyrics on the wall.
 import { COMMON, RECORD, ARM, LYRICS, SHELF, PANEL, BUTTONS, KNOB, CAM, TX, TY, SHIFT, project } from './scene.js';
 import { findLyrics, fullLength } from './lyrics.js';
-import { drawFallbackCover, readCover, palette, drawLabel } from './cover.js';
+import { drawFallbackCover, readCover, palette, drawLabel, drawBack } from './cover.js';
 import { demoNow, demoDo } from './demo.js';
 
 const params = new URLSearchParams(location.search);
@@ -20,7 +20,7 @@ const FS = `#version 300 es
 precision highp float; precision highp int;
 ${COMMON}
 out vec4 outColor;
-uniform sampler2D uLamp, uGlow, uWin, uMask, uArtA, uArtB, uLabel, uText, uShelf;
+uniform sampler2D uLamp, uGlow, uWin, uMask, uArtA, uArtB, uLabel, uText, uShelf, uBack, uBare;
 uniform vec3 uScale;                 // stored brightness range of each plate
 uniform vec2 uRes, uCropS, uCropO;   // canvas size, and canvas -> plate mapping
 uniform vec3 uLampC, uGlowC, uWinC;
@@ -32,6 +32,10 @@ uniform float uSlots[5];
 uniform vec3 uBtn[5];                // x, radius, heat (0 rest, 1 pointed at, 2 pressed)
 uniform vec2 uKnob;                  // volume 0..1 (below 0: none to show), heat
 uniform float uPause;                // 0 shows play, 1 shows pause
+uniform vec3 uSlvC, uSlvX, uSlvU;    // the sleeve as it is held now: centre, right, up
+uniform vec4 uSlvP;                  // 1 while it is off its stand, how far it is out, shine, where the shine is
+uniform vec4 uBareR;                 // the part of the plate that uBare covers
+const float COVER = 6.0;             // how brightly the cover is lit
 
 float h11(float p) { p = fract(p * .1031); p *= p + 33.33; return fract(p * (p + p)); }
 float h21(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
@@ -105,6 +109,23 @@ void main() {
   }
   vec3 col = lampL + rest;
 
+  // ---- where this pixel meets the sleeve, and the wall behind it once it is picked up
+  vec3 sN = cross(uSlvX, uSlvU); float sd = dot(sN, rd) < 0. ? 1. : -1.; vec3 sP = CAM + rd * (dot(uSlvC + sN * .16 * sd - CAM, sN) / dot(rd, sN)) - uSlvC;
+  vec2 sq = vec2(dot(sP, uSlvX) * sd, -dot(sP, uSlvU)) / (2. * SLV_H) + .5, sdx = dFdx(sq), sdy = dFdy(sq); float sa = mask.r, stand = 1.;
+  if (uSlvP.x > .5) {
+    vec2 fw = max(abs(sdx) + abs(sdy), 1e-5), e = clamp(min(sq, 1. - sq) / fw + .5, 0., 1.);
+    vec3 p0 = CAM + rd * (dot(SLV_O + SLV_N * .16 - CAM, SLV_N) / dot(rd, SLV_N)) - SLV_O; vec2 q0 = vec2(p0.x / (2. * SLV_H) + .5, 1. - dot(p0, SLV_U) / (2. * SLV_H));
+    if (q0.y > .9 && q0.y < 1.12 && q0.x > .13 && q0.x < .87) stand = mask.r;
+    sa = abs(sq.x - .5) < .8 && abs(sq.y - .5) < .8 ? e.x * e.y * stand : 0.;
+    vec2 b = (u - uBareR.xy) / max(uBareR.zw, vec2(1e-4));
+    if (b.x > 0. && b.x < 1. && b.y > 0. && b.y < 1.) {
+      float w = 4.5 / float(textureSize(uBare, 0).x); vec2 t = vec2(clamp(b.x, w, 1. - w) / 3., 1. - b.y);
+      vec3 bl = dec(textureLod(uBare, t, 0.).rgb, uScale.x) * uLampC + dec(textureLod(uBare, t + vec2(1. / 3., 0.), 0.).rgb, uScale.y) * uGlowC + dec(textureLod(uBare, t + vec2(2. / 3., 0.), 0.).rgb, uScale.z) * uWinC;
+      float away = length(max(abs(sq - vec2(.5, .47)) - .5, 0.)); bl *= 1. - .45 * smoothstep(.20, .0, away);                      // its shadow goes along with it
+      col = mix(col, bl, max(smoothstep(0., .02, mask.r), uSlvP.y) * smoothstep(1., .93, b.x) * smoothstep(0., .05, b.y) * smoothstep(1., .93, b.y));
+    }
+  }
+
   // ---- wall: lyrics as warm light, then the shelf of finished records
   if (mask.b > .003) {
     vec2 w = (CAM + rd * (CAM.z / 1.)).xy;
@@ -136,14 +157,22 @@ void main() {
   }
 
   // ---- sleeve
-  if (mask.r > .003) {
-    float t = dot(SLV_O + SLV_N * .16 - CAM, SLV_N) / dot(rd, SLV_N); vec3 P = CAM + rd * t - SLV_O;
-    vec2 q = vec2(P.x / (2. * SLV_H) + .5, 1. - dot(P, SLV_U) / (2. * SLV_H));
-    vec3 a = mix(texture(uArtA, q).rgb, texture(uArtB, q).rgb, uArtMix);
-    vec3 lit = col / .3;
-    vec2 ed = min(q, 1. - q); float wear = (1. - smoothstep(.0, .006, min(ed.x, ed.y))) * .10;
-    lit = mix(lit, vec3(dot(lit, vec3(.34, .50, .16))), .55); vec3 c = (a * .95 + wear) * lit * 1.85 + lit * .010;
-    col = mix(col, c, mask.r);
+  if (sa > .003) {
+    vec3 gray = vec3(.34, .50, .16); vec2 at = clamp(vec2((uSlvC.x + sP.x - SLV_O.x) / (2. * SLV_H) + .5, sq.y), vec2(.012), vec2(.988, .955));   // it keeps the light of its place on the stand
+    vec3 lit = room(toPlate(SLV_O + SLV_N * .16 + vec3((at.x - .5) * 2. * SLV_H, 0., 0.) + SLV_U * (1. - at.y) * 2. * SLV_H), 0.) / .3; lit = mix(lit, vec3(dot(lit, gray)), .74);
+    vec3 nf = sN * sd; lit *= mix(.55, 1., clamp(dot(nf, SLV_N), 0., 1.)); lit += uLampC * vec3(1., .74, .50) * .20 * max(dot(nf, normalize(LAMP - uSlvC - sP)) - .14, 0.);   // turned to the lamp, it catches it
+    vec3 a = sd < 0. ? textureGrad(uBack, sq, sdx, sdy).rgb : mix(textureGrad(uArtA, sq, sdx, sdy).rgb, textureGrad(uArtB, sq, sdx, sdy).rgb, uArtMix);
+    vec2 ed = min(sq, 1. - sq); float wear = (1. - smoothstep(.0, .006, min(ed.x, ed.y))) * .10;
+    float y = dot(lit, gray) * COVER, over = max(y - .85, 0.); lit *= (min(y, .85) + over / (1. + over * 2.2)) / max(y, 1e-4);   // sun on it is bright, but the picture stays readable
+    vec3 c = (a * .95 + wear) * lit * COVER + lit * .010;
+    float s = sq.x * .86 + sq.y * .42 - uSlvP.w; s = exp(-s * s / .016) * .7 + exp(-(s - .24) * (s - .24) / .0014) * .4;
+    c += (uLampC * vec3(1., .74, .50) * .5 + uWinC * .5) * s * uSlvP.z;
+    col = mix(col, c, sa);
+  }
+  if (uSlvP.x > .5) {                                                 // the thin side of the cardboard
+    float so = dot(uSlvX, uSlvC - CAM) > 0. ? -1. : 1.; vec3 eN = uSlvX * so, e = CAM + rd * (dot(uSlvC + eN * SLV_H - CAM, eN) / dot(rd, eN)) - uSlvC;
+    vec2 k = vec2(dot(e, sN), dot(e, uSlvU)), kw = max(abs(dFdx(k)) + abs(dFdy(k)), 1e-5), r = clamp((vec2(.16, SLV_H) - abs(k)) / kw + .5, 0., 1.);
+    if (dot(rd, eN) < 0. && abs(k.x) < 2. && abs(k.y) < 17.) col = mix(col, vec3(.55, .50, .43) * dot(room(toPlate(SLV_O + SLV_U * 15.), 3.) / .3, vec3(.34, .50, .16)) * COVER, r.x * r.y * stand);
   }
 
   // ---- record
@@ -241,7 +270,7 @@ const loc = {}; const U = n => loc[n] ??= gl.getUniformLocation(prog, n);
 
 // ---------------------------------------------------------------- textures
 const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
-const UNITS = ['uLamp', 'uGlow', 'uWin', 'uMask', 'uArtA', 'uArtB', 'uLabel', 'uText', 'uShelf'], TEX = {};
+const UNITS = ['uLamp', 'uGlow', 'uWin', 'uMask', 'uArtA', 'uArtB', 'uLabel', 'uText', 'uShelf', 'uBack', 'uBare'], TEX = {};
 UNITS.forEach((n, i) => {
   TEX[n] = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, TEX[n]); gl.uniform1i(U(n), i);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
@@ -266,6 +295,7 @@ const S = {
   lines: null, active: -2, scroll: 0, textDirty: true, slots: [0, 0, 0, 0, 0],
   full: 3,
   vol: -1, volS: -1, pause: 0, heat: [0, 0, 0, 0, 0], slotHeat: 0, hover: null, pressed: null, pressedAt: 0, hold: 0, volHold: 0,
+  near: 0, tiltX: 0, tiltY: 0, atX: 0, atY: 0, flip: 0, flipTo: 0, flipAt: 0, back: '',
 };
 const position = () => S.now.pos + (S.now.playing ? (performance.now() - S.at) / 1000 : 0);
 
@@ -329,7 +359,7 @@ function drawText() {
   } else if (n.title) {                                       // no lyrics: the title gets the wall
     const big = unit * 4.3, rows = wrap(n.title, `400 ${big}px ${SERIF}`, w - unit * 1.2).slice(0, 4); let y = h * .30;
     tc.globalAlpha = .95; for (const r of rows) { tc.fillText(r, edge(rtlHead), y + big * .8); y += big * 1.1; }
-    tc.globalAlpha = .6; const f = `500 ${unit * 1.75}px ${SANS}`; tc.direction = isRTL(n.artist) ? 'rtl' : 'ltr'; const s = fit(n.artist, f); tc.font = f; tc.fillText(s, edge(rtlHead), y + unit * 2.6);
+    tc.globalAlpha = .6; const f = `500 ${unit * 1.75}px ${SANS}`; tc.direction = isRTL(n.artist) ? 'rtl' : 'ltr'; tc.textAlign = rtlHead ? 'right' : 'left'; const s = fit(n.artist, f); tc.font = f; tc.fillText(s, edge(rtlHead), y + unit * 2.6);
   } else {
     tc.globalAlpha = .8; tc.font = `400 ${unit * 4.3}px ${SERIF}`; tc.fillText('Put a record on.', edge(false), h * .42);
     tc.globalAlpha = .5; tc.font = `500 ${unit * 1.6}px ${SANS}`; tc.fillText('Play something in Spotify to start.', edge(false), h * .42 + unit * 3.6);
@@ -353,7 +383,7 @@ function stepLyrics(dt) {
 let ticket = 0;
 async function setCover(cv, id) {
   const back = S.artTo ? 'uArtA' : 'uArtB'; upload(back, cv, { srgb: true }); S.artTo = S.artTo ? 0 : 1;
-  S.cover = cv; S.coverId = id; const pal = palette(cv); S.glowTo = pal.glow; upload('uLabel', drawLabel(pal, S.now), { srgb: true }); S.full = 2;
+  S.cover = cv; S.coverId = id; const pal = S.pal = palette(cv); S.glowTo = pal.glow; upload('uLabel', drawLabel(pal, S.now), { srgb: true }); S.full = 2;
 }
 async function onNow(n) {
   const prev = S.now, t = performance.now();
@@ -411,6 +441,10 @@ function rect(pts) {                                                // world poi
   x0 = clamp(Math.floor(x0 * canvas.width) - 3, 0, canvas.width); y0 = clamp(Math.floor(y0 * canvas.height) - 3, 0, canvas.height);
   return [x0, y0, clamp(Math.ceil(x1 * canvas.width) + 3, 0, canvas.width) - x0, clamp(Math.ceil(y1 * canvas.height) + 3, 0, canvas.height) - y0];
 }
+function part(u0, v0, u1, v1) {                                     // the same, from a part of the plate
+  const X = u => clamp(Math.round((u - crop[2]) / crop[0] * canvas.width), 0, canvas.width), Y = v => clamp(Math.round((v - crop[3]) / crop[1] * canvas.height), 0, canvas.height);
+  return [X(u0), Y(v0), X(u1) - X(u0), Y(v1) - Y(v0)];
+}
 const box = (x0, x1, y0, y1, z0, z1) => [x0, x1].flatMap(x => [y0, y1].flatMap(y => [z0, z1].map(z => [x, y, z])));
 const DECK = box(-20, 27, 8.5, 16.5, 10, 45.2), DISC = box(-17.4, 13.4, 11, 11.6, 12.6, 43.4), STEAM = box(-36, -22, 7.5, 23.5, 43, 43), WORDS = box(LYRICS.x, LYRICS.x + LYRICS.w, LYRICS.y, LYRICS.y + LYRICS.h, 0, 0);
 
@@ -436,7 +470,8 @@ function frame(t) {
   // tonearm: lift, swing, lower
   const goal = on ? armAngle(lerp(14.4, 6.6, p)) : REST, far = Math.abs(goal - S.arm); let armMoves = false;
   if (far > .012) { if (S.lift < 1.25) { S.lift = Math.min(1.4, S.lift + dt * 2.6); } else S.arm += Math.sign(goal - S.arm) * Math.min(far, dt * .55 * Math.min(1, far * 5 + .12)); armMoves = true; }
-  else { S.arm = goal; const to = on ? 0 : .35; if (Math.abs(S.lift - to) > .004) { S.lift += Math.sign(to - S.lift) * Math.min(Math.abs(to - S.lift), dt * 1.1); armMoves = true; } }
+  else { if (far > 5e-4) { S.arm = goal; armMoves = true; }          // tiny steps, and all of the arm is drawn again each time, so it stays in one piece
+    const to = on ? 0 : .35; if (Math.abs(S.lift - to) > .004) { S.lift += Math.sign(to - S.lift) * Math.min(Math.abs(to - S.lift), dt * 1.1); armMoves = true; } }
   ease('speed', on ? 3.4907 : 0, on ? 1.6 : 1.1, dt, .01); S.spin = (S.spin + S.speed * dt) % 6.2831853;
 
   // light follows the music and the clock
@@ -447,7 +482,7 @@ function frame(t) {
   { const d = S.artTo - S.artMix; if (d) { S.artMix = clamp(S.artMix + Math.sign(d) * dt / 1.1, 0, 1); full = true; } }
   full = ease('text', S.now.lyrics ? 1 : 0, 3, dt) || full;
   for (let i = 0; i < 5; i++) if (S.slots[i] > 0 && S.slots[i] < 1) { S.slots[i] = Math.min(1, S.slots[i] + dt / .9); full = true; }
-  const words = stepLyrics(dt), panel = stepPanel(dt);
+  const words = stepLyrics(dt), panel = stepPanel(dt), cover = stepCover(dt);
   if (S.full > 0) { S.full--; full = true; }
 
   gl.viewport(0, 0, canvas.width, canvas.height);
@@ -459,8 +494,9 @@ function frame(t) {
   gl.uniform3f(U('uArm'), S.arm, S.lift, 0); gl.uniform4f(U('uLyr'), LYRICS.x, LYRICS.y, LYRICS.w, LYRICS.h); gl.uniform4f(U('uShelfR'), SHELF.x, SHELF.y, SHELF.size, SHELF.size + SHELF.gap);
   gl.uniform1fv(U('uSlots'), S.slots.map(s => s <= 0 ? 0 : s * s * (3 - 2 * s)));
   gl.uniform3fv(U('uBtn'), BUTTONS.flatMap((b, i) => [b.x, b.r, S.heat[i]])); gl.uniform2f(U('uKnob'), S.volS, S.slotHeat); gl.uniform1f(U('uPause'), S.pause);
+  holdCover();
   if (full) draw(null);
-  else { if (panel) draw(rect(FRONT)); if (words) draw(rect(WORDS)); if (armMoves) draw(rect(DECK)); else if (S.speed > .01) draw(rect(DISC)); draw(rect(STEAM)); }
+  else { if (cover) draw(part(0, .2, .4, .84)); if (panel) draw(rect(FRONT)); if (words) draw(rect(WORDS)); if (armMoves) draw(rect(DECK)); else if (S.speed > .01) draw(rect(DISC)); draw(rect(STEAM)); }
   if (!started) { started = true; canvas.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1200, easing: 'ease-out' }); }
 }
 
@@ -475,12 +511,12 @@ function control(x, y) {                                             // window f
     if (r < KNOB.r) return { id: 'knob', to: r < .7 ? S.vol : clamp(Math.atan2(kx, ky) / 2.3562 / 2 + .5, 0, 1) };
     if (Math.hypot(sx, sy) < 3.3) return { id: 'knob', to: clamp(Math.atan2(sx, sy) / 2.3562 / 2 + .5, 0, 1) };
   }
-  return null;
+  const s = onCover(u, v); return s && { id: 'cover', x: s[0], y: s[1] };
 }
 function pointer(kind, x, y) {
-  const c = kind === 'leave' ? null : control(x, y); S.hover = c?.id ?? null;
+  const c = kind === 'leave' ? null : control(x, y); S.hover = c?.id ?? null; if (c?.id === 'cover') { S.atX = c.x; S.atY = c.y; }
   if (kind === 'louder' || kind === 'softer') { if (c?.id === 'knob' || c?.id === 'volup' || c?.id === 'voldown') volume(S.vol + (kind === 'louder' ? .02 : -.02)); return c; }
-  if (kind === 'down' && c) { S.pressed = c.id; S.pressedAt = performance.now(); if (c.id === 'knob') volume(c.to); else send(c.id); }
+  if (kind === 'down' && c) { S.pressed = c.id; S.pressedAt = performance.now(); if (c.id === 'knob') volume(c.to); else if (c.id === 'cover') { S.flipTo = 1 - S.flipTo; S.flipAt = S.pressedAt; } else send(c.id); }
   if (kind === 'up' || kind === 'leave') S.released = true; else if (kind === 'down') S.released = false;
   return c;
 }
@@ -492,18 +528,45 @@ function stepPanel(dt) {
   S.pause = go(S.pause, S.now.playing ? 1 : 0, 18); S.volS = S.vol < 0 || S.volS < 0 ? (moving ||= S.volS !== S.vol, S.vol) : go(S.volS, S.vol, 14);
   return moving;
 }
+
+// ---------------------------------------------------------------- the album cover: it leans to the mouse, and a click turns it over
+const SLV = { x: -46, y: .9, z: 10, h: 15.5, uy: .9659258, uz: -.2588190 };
+function onCover(u, v) {                                             // -1..1 across the cover as it stands, or null
+  const d = [(u * 2 - 1) * TX, SHIFT + (v * 2 - 1) * TY, -1], ny = -SLV.uz, nz = SLV.uy;
+  const t = ((SLV.y + ny * .16 - CAM[1]) * ny + (SLV.z + nz * .16 - CAM[2]) * nz) / (d[1] * ny + d[2] * nz);
+  const x = CAM[0] + d[0] * t - SLV.x, y = (CAM[1] + d[1] * t - SLV.y) * SLV.uy + (CAM[2] + d[2] * t - SLV.z) * SLV.uz;
+  return Math.abs(x) < SLV.h && y > 0 && y < SLV.h * 2 ? [x / SLV.h, y / SLV.h - 1] : null;
+}
+function stepCover(dt) {
+  const t = performance.now(), here = S.hover === 'cover'; if (here && S.flipTo) S.flipAt = t; if (S.flipTo && t - S.flipAt > 9000) S.flipTo = 0;
+  let moving = ease('near', here ? 1 : 0, 9, dt); moving = ease('tiltX', here ? S.atX : 0, 9, dt) || moving; moving = ease('tiltY', here ? S.atY : 0, 9, dt) || moving;
+  if (S.flip !== S.flipTo) { const d = S.flipTo - S.flip; S.flip += Math.sign(d) * Math.min(Math.abs(d), dt / 1.05); moving = true; }
+  if (S.flip > 0 && S.cover) {                                       // the back shows the time, so it is printed again every second
+    const at = Math.floor(position()), key = `${S.key}|${S.coverId}|${at}`;
+    if (key !== S.back) { S.back = key; upload('uBack', drawBack(S.pal, S.now, S.cover, at, fullLength(S.now)), { srgb: true }); moving = true; }
+  }
+  const before = S.coverMoved; S.coverMoved = moving; return moving || before;
+}
+function holdCover() {
+  const f = S.flip * S.flip * (3 - 2 * S.flip), out = Math.sin(Math.PI * f), a = Math.PI * f + S.tiltX * .135, b = S.tiltY * .09 * Math.cos(Math.PI * f);
+  const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), N = [sa, -SLV.uz * ca, SLV.uy * ca], X = [ca, SLV.uz * sa, -SLV.uy * sa];
+  const near = 7 * S.near * (1 - .5 * out) + 10 * out, up = near * .36 + .15 * S.near + 5.5 * out;                            // straight towards you, and up out of the stand
+  gl.uniform3f(U('uSlvC'), SLV.x + near * .158, SLV.y + SLV.h * SLV.uy + up, SLV.z + SLV.h * SLV.uz + near); gl.uniform3f(U('uSlvX'), X[0], X[1], X[2]);
+  gl.uniform3f(U('uSlvU'), -N[0] * sb, SLV.uy * cb - N[1] * sb, SLV.uz * cb - N[2] * sb);
+  const off = S.near > 0 || S.tiltX !== 0 || S.tiltY !== 0 || out > 1e-6;
+  gl.uniform4f(U('uSlvP'), off ? 1 : 0, Math.min(1, out * 1.7), .11 * Math.max(S.near, out), .66 + S.tiltX * .5 - S.tiltY * .2 + (f - .5) * 1.4 * out);
+}
 // Behind the desktop icons the page gets no mouse of its own, so the app passes it along.
 if (!DEMO) new EventSource('/api/pointer').onmessage = e => { const [kind, x, y] = e.data.split(' '); pointer(kind, +x, +y); };
 
 // ---------------------------------------------------------------- mouse + keys (full-screen window mode)
 const inside = (e, pts) => { const r = rect(pts), s = canvas.width / innerWidth, x = e.clientX * s, y = canvas.height - e.clientY * s; return x > r[0] && x < r[0] + r[2] && y > r[1] && y < r[1] + r[3]; };
-const SLEEVE = box(-61.5, -30.5, 1, 30, 6, 6);
-let idle; addEventListener('pointermove', e => { document.body.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => document.body.classList.add('idle'), 2500); const c = pointer('move', e.clientX / innerWidth, e.clientY / innerHeight); canvas.style.cursor = c || inside(e, DECK) || inside(e, SLEEVE) ? 'pointer' : ''; });
+let idle; addEventListener('pointermove', e => { document.body.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => document.body.classList.add('idle'), 2500); const c = pointer('move', e.clientX / innerWidth, e.clientY / innerHeight); canvas.style.cursor = c || inside(e, DECK) ? 'pointer' : ''; });
 addEventListener('pointerdown', e => { if (e.button === 0) pointer('down', e.clientX / innerWidth, e.clientY / innerHeight); });
 addEventListener('pointerup', e => pointer('up', e.clientX / innerWidth, e.clientY / innerHeight));
 addEventListener('wheel', e => pointer(e.deltaY < 0 ? 'louder' : 'softer', e.clientX / innerWidth, e.clientY / innerHeight), { passive: true });
 document.addEventListener('pointerleave', () => pointer('leave'));
-addEventListener('click', e => { if (control(e.clientX / innerWidth, e.clientY / innerHeight)) return; if (inside(e, DECK)) send('toggle'); else if (inside(e, SLEEVE)) send('next'); });
+addEventListener('click', e => { if (control(e.clientX / innerWidth, e.clientY / innerHeight)) return; if (inside(e, DECK)) send('toggle'); });
 addEventListener('keydown', e => { const k = { ' ': 'toggle', ArrowRight: 'next', ArrowLeft: 'prev', ArrowUp: 'volup', ArrowDown: 'voldown', l: 'lyrics', L: 'lyrics' }[e.key]; if (k) { e.preventDefault(); send(k); } });
 addEventListener('resize', () => { S.full = 3; });
 
@@ -512,5 +575,6 @@ window.vinyl = S;
 const [meta, ...plates] = await Promise.all([fetch('assets/meta.json').then(r => r.json()), ...['lamp', 'glow', 'window', 'mask'].map(n => image(`assets/${n}.png`))]);
 ['uLamp', 'uGlow', 'uWin', 'uMask'].forEach((n, i) => upload(n, plates[i], { flip: true, mips: i < 3 }));
 gl.uniform3f(U('uScale'), meta.lamp, meta.glow, meta.window);
+if (meta.bare) { upload('uBare', await image('assets/bare.png'), { mips: false }); gl.uniform4f(U('uBareR'), ...meta.bare); }
 await document.fonts.ready;
 resize(); drawShelf(false); poll(); requestAnimationFrame(frame);
