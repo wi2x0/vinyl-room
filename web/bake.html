@@ -11,6 +11,8 @@
 import { COMMON } from './scene.js';
 const Q = new URLSearchParams(location.search);
 const W = +(Q.get('w') || 960), H = Math.round(W * 9 / 16), SPP = +(Q.get('spp') || 64), TILES = +(Q.get('tiles') || 6);
+// ?region=x0,y0,x1,y1 (0..1, y up) renders only that part and blends it into the plates already saved
+const REG = (Q.get('region') || '0,0,1,1').split(',').map(Number), PART = Q.has('region'), RX0 = Math.floor(REG[0] * W), RX1 = Math.ceil(REG[2] * W), RY0 = Math.floor(REG[1] * H), RY1 = Math.ceil(REG[3] * H);
 const say = t => { document.getElementById('s').textContent = t; window.bakeStatus = t; };
 
 const VS = `#version 300 es
@@ -40,7 +42,7 @@ vec2 map(vec3 p) {
   vec2 d = vec2(1e3, 0.);
   // turntable
   vec3 q = p - vec3(3., 0., 28.);
-  float b = sdBox(q - vec3(0., 6.6, 0.), vec3(22.6, 6.6, 17.6), 0.);
+  float b = sdBox(q - vec3(0., 6.6, 0.), vec3(22.6, 6.6, 19.2), 0.);
   if (b > 1.5) d.x = b; else {
     vec3 f = vec3(abs(q.x) - 18., q.y - .8, abs(q.z) - 13.);
     d = U(d, sdCyl(f, 2.2, .85, .2), 11.);
@@ -56,6 +58,19 @@ vec2 map(vec3 p) {
     d = U(d, sdCyl(p - vec3(14.9, 10.7, 29.5), .42, 1.75, .15), 9.);
     d = U(d, sdCyl(p - vec3(20.6, 9.6, 40.2), 1.7, .75, .25), 12.);
     d = U(d, sdCyl(p - vec3(16., 9.3, 41.4), .75, .4, .15), 12.);
+    float s = sdBox(p - vec3(3.35, 4.9, 45.9), vec3(20., 2.6, 1.), 0.);
+    if (s > .5) d.x = min(d.x, s); else {                       // buttons and knob; e.y points out of the wood
+      vec4 k = ctl(p.x); vec3 e = vec3(p.x - k.x, p.z - 45., p.y - 4.9);
+      if (k.w > .5) {
+        d = U(d, sdCyl(e, 2.28, .14, .05), 11.);
+        float knurl = .024 * cos(atan(e.z, e.x) * 48.) * smoothstep(.2, .35, e.y) * smoothstep(1.05, .85, e.y);
+        d = U(d, sdCyl(e - vec3(0., k.z * .5, 0.), k.y + knurl, k.z * .5, .20) * .8, 21.);
+      } else {
+        d = U(d, max(sdCyl(e, k.y + .44, .44, .17), k.y + .07 - length(e.xz)), 22.);
+        d = U(d, sdCyl(e, k.y + .1, .05, .01), 11.);
+        d = U(d, max(sdCyl(e - vec3(0., k.z * .5, 0.), k.y, k.z * .5, .15), length(e - vec3(0., k.z - 4.2 * k.y, 0.)) - 4.2 * k.y), 20.);
+      }
+    }
   }
   // sleeve in its stand
   b = sdBox(p - vec3(-46., 16., 6.5), vec3(16., 16., 8.), 0.);
@@ -162,6 +177,11 @@ Mat material(int m, vec3 p, inout vec3 n) {
   else if (m == 17) { o.alb = vec3(.36, .085, .045) * (.9 + .2 * vn(p.xz * 6.)); o.rough = .6; }
   else if (m == 18) { o.alb = vec3(.055, .105, .100) * (.9 + .2 * vn(p.xz * 6.)); o.rough = .6; }
   else if (m == 19) { o.alb = vec3(.62, .56, .45) * (.75 + .25 * vn(vec2(p.x * .4, p.y * 24.))); o.f0 = vec3(0.); }
+  else if (m >= 20) {                        // turned parts: fine rings, so light spreads across them as it does on a record
+    vec4 k = ctl(p.x); vec2 r = p.xy - vec2(k.x, 4.9); float l = length(r); r /= max(l, 1e-3); float face = smoothstep(.75, .95, n.z), w = rnd() * 2. - 1.;
+    if (m == 20) { n = normalize(n + vec3(r, 0.) * w * .80 * face * (.85 + .15 * sin(l * 21.))); o.alb = vec3(.016); o.f0 = vec3(.10); o.rough = .22; }
+    else { o.alb = vec3(.87, .60, .33); o.metal = true; o.rough = m == 21 ? .20 : .17; if (m == 21) n = normalize(n + vec3(r, 0.) * w * face * (.40 + .05 * sin(l * 15.))); }
+  }
   return o;
 }
 
@@ -197,14 +217,20 @@ void main() {
   st = hashi(uint(gl_FragCoord.x) + 8192u * hashi(uint(gl_FragCoord.y) + 8192u * uint(uSeed)));
   vec2 j = vec2(rnd() + rnd(), rnd() + rnd()) - 1.;     // tent filter
   vec3 ro = CAM, rd = normalize(camRay((gl_FragCoord.xy + j * .75) / uRes));
-  vec3 thr = vec3(1.), L0 = vec3(0.), L1 = vec3(0.), L2 = vec3(0.); vec4 mask = vec4(0.); bool sharp = true;
+  vec3 thr = vec3(1.), L0 = vec3(0.), L1 = vec3(0.), L2 = vec3(0.); vec4 mask = vec4(0.); bool sharp = true, turned = false;
   for (int b = ZERO; b < 5; b++) {
     int m; vec3 n; float t = hit(ro, rd, m, n);
-    if (m == 0) { float up = .5 + .5 * rd.y; L0 += thr * vec3(1., .66, .38) * mix(.10, .17, up); L1 += thr * .02; L2 += thr * mix(.05, .16, up); break; }
+    if (m == 0) { float up = .5 + .5 * rd.y; L0 += thr * vec3(1., .66, .38) * mix(.10, .17, up); L1 += thr * .02; L2 += thr * mix(.05, .16, up);
+      if (turned && sharp) { vec3 l = normalize(rd);               // what the rest of the room adds to shiny parts that face it
+        L0 += thr * vec3(1., .62, .33) * 2.4 * exp(-11. * (1. - dot(l, normalize(vec3(.60, .66, .46)))));
+        L0 += thr * vec3(1., .66, .38) * 1.5 * exp(-30. * (1. - dot(l, normalize(vec3(.37, .12, .92)))));
+        L2 += thr * .9 * smoothstep(.93, .97, dot(l, normalize(vec3(-.70, .52, .50)))); }
+      break; }
     vec3 p = ro + rd * t;
     if (m == 13 && sharp) { float c = max(dot(n, -rd), 0.); L0 += thr * mix(vec3(.95, .40, .13), vec3(2.1, 1.32, .70), pow(c, .7)); }
     if (dot(n, rd) > 0.) n = -n;
     vec3 gn = n; Mat k = material(m, p, n);
+    if (b == 0) turned = m >= 20;
     if (b == 0) mask = vec4(m == 4 ? 1. : 0., m == 10 ? 1. : 0., m == 1 ? 1. : 0., 1.);
     float nv = max(dot(n, -rd), 0.), fr = pow(1. - nv, 5.); vec3 F = k.metal ? k.alb + (1. - k.alb) * fr : k.f0 + (1. - k.f0) * fr * step(.001, k.f0.x) * (1. - k.rough);
     float pS = k.metal ? 1. : (k.f0.x < .001 ? 0. : clamp(F.x * 3., .12, .8));
@@ -254,9 +280,9 @@ for (let s = 0; s < SPP; s++) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.useProgram(prog); gl.enable(gl.BLEND); gl.enable(gl.SCISSOR_TEST);
   gl.uniform2f(gl.getUniformLocation(prog, 'uRes'), W, H); gl.uniform1i(gl.getUniformLocation(prog, 'uSeed'), s + 1);
   for (let i = 0; i < TILES; i++) {
-    const y0 = Math.floor(H * i / TILES), y1 = Math.floor(H * (i + 1) / TILES);
-    gl.scissor(0, y0, W, y1 - y0); gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.readPixels(0, y0, 1, 1, gl.RGBA, gl.FLOAT, px);   // wait for the GPU so the desktop stays responsive
+    const y0 = RY0 + Math.floor((RY1 - RY0) * i / TILES), y1 = RY0 + Math.floor((RY1 - RY0) * (i + 1) / TILES);
+    gl.scissor(RX0, y0, RX1 - RX0, y1 - y0); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.readPixels(RX0, y0, 1, 1, gl.RGBA, gl.FLOAT, px);   // wait for the GPU so the desktop stays responsive
     await tick();
   }
   gl.disable(gl.SCISSOR_TEST);
@@ -265,16 +291,20 @@ for (let s = 0; s < SPP; s++) {
 }
 
 if (Q.has('save')) {
-  const meta = { w: W, h: H, spp: SPP }, names = ['lamp', 'glow', 'window', 'mask'];
+  const names = ['lamp', 'glow', 'window', 'mask'], saved = PART ? await (await fetch('assets/meta.json')).json() : null, meta = saved ? { ...saved } : { w: W, h: H, spp: SPP };
+  if (saved && (saved.w !== W || saved.h !== H)) { say('a region needs the same size as the saved plates'); throw 0; }
+  const EDGE = 14, share = (x, y) => Math.min(1, Math.max(0, Math.min(x - RX0, RX1 - 1 - x, RY0 ? y - RY0 : 1e4, RY1 - 1 - y) / EDGE));     // y up
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   for (let i = 0; i < 4; i++) {
     say('saving ' + names[i]);
     const f = new Float32Array(W * H * 4); gl.readBuffer(ALL[i]); gl.readPixels(0, 0, W, H, gl.RGBA, gl.FLOAT, f);
-    const n = f[3] || 1, im = new ImageData(W, H), d = im.data; let S = 1;
-    if (i < 3) { const v = []; for (let k = 0; k < f.length; k += 4 * 7) v.push(Math.max(f[k], f[k + 1], f[k + 2]) / n); v.sort((a, b) => a - b); S = v[Math.floor(v.length * (i === 0 ? .9995 : .998))] * 1.02; }
+    const n = f[((RY0 + 2) * W + RX0 + 2) * 4 + 3] || 1; let im = new ImageData(W, H), S = 1;
+    if (PART) { const old = new Image(); old.src = `assets/${names[i]}.png?old`; await old.decode(); const c = new OffscreenCanvas(W, H).getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' }); c.drawImage(old, 0, 0); im = c.getImageData(0, 0, W, H); S = saved[names[i]]; }
+    const d = im.data;
+    if (i < 3 && !PART) { const v = []; for (let k = 0; k < f.length; k += 4 * 7) v.push(Math.max(f[k], f[k + 1], f[k + 2]) / n); v.sort((a, b) => a - b); S = v[Math.floor(v.length * (i === 0 ? .9995 : .998))] * 1.02; }
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-      const a = ((H - 1 - y) * W + x) * 4, o = (y * W + x) * 4;
-      for (let c = 0; c < 3; c++) { let v = f[a + c] / n / S; v = i < 3 ? Math.pow(Math.min(Math.max(v, 0), 1), 1 / 2.2) : v; d[o + c] = Math.min(255, Math.floor(v * 255 + (i < 3 ? Math.random() : .5))); }
+      const a = ((H - 1 - y) * W + x) * 4, o = (y * W + x) * 4, k = PART ? share(x, H - 1 - y) : 1; if (k <= 0) continue;
+      for (let c = 0; c < 3; c++) { let v = f[a + c] / n / S; v = i < 3 ? Math.pow(Math.min(Math.max(v, 0), 1), 1 / 2.2) : v; const z = Math.min(255, Math.floor(v * 255 + (i < 3 ? Math.random() : .5))); d[o + c] = k < 1 ? Math.round(d[o + c] * (1 - k) + z * k) : z; }
       d[o + 3] = 255;
     }
     meta[names[i]] = S;

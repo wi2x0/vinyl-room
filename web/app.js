@@ -1,10 +1,10 @@
 // Vinyl Room: the moving half of the scene.
 // The still light was rendered ahead of time (bake.html). Here we mix those lights, put the current
 // cover on the sleeve, spin the record, move the tonearm, and write the lyrics on the wall.
-import { COMMON, RECORD, ARM, LYRICS, SHELF, project } from './scene.js';
-import { findLyrics } from './lyrics.js';
+import { COMMON, RECORD, ARM, LYRICS, SHELF, PANEL, BUTTONS, KNOB, CAM, TX, TY, SHIFT, project } from './scene.js';
+import { findLyrics, fullLength } from './lyrics.js';
 import { drawFallbackCover, readCover, palette, drawLabel } from './cover.js';
-import { demoNow } from './demo.js';
+import { demoNow, demoDo } from './demo.js';
 
 const params = new URLSearchParams(location.search);
 const DEMO = params.has('demo');
@@ -29,6 +29,9 @@ uniform vec3 uArm;                   // angle, lift, unused
 uniform vec4 uLyr;                   // wall rectangle x, y, w, h
 uniform vec4 uShelfR;                // x, y, size, pitch
 uniform float uSlots[5];
+uniform vec3 uBtn[5];                // x, radius, heat (0 rest, 1 pointed at, 2 pressed)
+uniform vec2 uKnob;                  // volume 0..1 (below 0: none to show), heat
+uniform float uPause;                // 0 shows play, 1 shows pause
 
 float h11(float p) { p = fract(p * .1031); p *= p + 33.33; return fract(p * (p + p)); }
 float h21(vec2 p) { vec3 q = fract(vec3(p.xyx) * .1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
@@ -65,11 +68,26 @@ vec2 arm(vec3 p) {
   return d;
 }
 
+// ---- icons printed on the buttons, as distances in cm
+float tri(vec2 p, float base, float tip, float h) { return max(base - p.x, dot(vec2(p.x - tip, abs(p.y)), normalize(vec2(h, tip - base)))); }
+float bar(vec2 p, vec2 b) { vec2 q = abs(p) - b; return length(max(q, 0.)) + min(max(q.x, q.y), 0.); }
+float icon(int i, vec2 p) {
+  if (i == 1) return mix(tri(p, -.48, .76, .72), min(bar(p - vec2(.33, 0.), vec2(.15, .64)), bar(p + vec2(.33, 0.), vec2(.15, .64))), uPause);
+  if (i == 0) p.x = -p.x;
+  if (i < 3) return min(tri(p, -.56, .36, .53), bar(p - vec2(.48, 0.), vec2(.09, .52)));
+  float d = bar(p, vec2(.44, .085)); return i == 4 ? min(d, bar(p, vec2(.085, .44))) : d;
+}
+// a point on the plane a height h out of the front of the turntable, from the middle of a control
+vec2 front(vec3 rd, float x, float h) { return (CAM + rd * (CAM.z - 45. - h)).xy - vec2(x, 4.9); }
 vec3 tone(vec3 x) { x *= 1.42; x = mix(vec3(dot(x, vec3(.3, .59, .11))), x, 1.04); x = pow(max(x, 0.), vec3(1.13)); return clamp((x * (2.51 * x + .03)) / (x * (2.43 * x + .59) + .14), 0., 1.); }
 
 void main() {
   vec2 cv = gl_FragCoord.xy / uRes, u = cv * uCropS + uCropO;
   vec3 rd = camRay(u); float px = 2. * TX * uCropS.x / uRes.x;      // cm per pixel per cm of distance
+  bool panel = false; { vec2 f = front(rd, 3., 0.); panel = abs(f.x) < 21.8 && abs(f.y) < 3.4; }
+  if (panel) for (int i = 0; i < 5; i++) {                           // a pressed cap sinks into its ring
+    float down = max(uBtn[i].z - 1., 0.); if (down > 0.) u.y -= down * .0026 * step(length(front(rd, uBtn[i].x, ctl(uBtn[i].x).z)), uBtn[i].y);
+  }
   vec4 mask = texture(uMask, u);
   vec3 lampL = dec(texture(uLamp, u).rgb, uScale.x) * uLampC;
   vec3 rest = dec(texture(uGlow, u).rgb, uScale.y) * uGlowC + dec(texture(uWin, u).rgb, uScale.z) * uWinC;
@@ -176,6 +194,25 @@ void main() {
     }
   }
 
+  // ---- print on the controls, and the pointer of the volume knob
+  if (panel) {
+    float w = px * (CAM.z - 45.) * .7; vec3 light = room(toPlate(vec3(2.9, 4.9, 45.)), 4.) / vec3(.41, .25, .135); vec3 ink = vec3(.90, .82, .68) * mix(light, vec3(dot(light, vec3(.34, .50, .16))), .45) * 2.3;
+    for (int i = 0; i < 5; i++) {
+      vec3 b = uBtn[i]; float hot = min(b.z, 1.), down = max(b.z - 1., 0.); vec2 q = front(rd, b.x, ctl(b.x).z - .34 * down); if (abs(q.x) > b.y + .5) continue;
+      float cap = smoothstep(b.y + w, b.y - w, length(q)); col *= 1. + cap * (.55 * hot - .80 * down);
+      col *= 1. - cap * down * .80 * smoothstep(-.42, .10, length(front(rd, b.x, ctl(b.x).z) + vec2(.20, .34)) - b.y);              // pressed in, the ring shades its edge
+      col = mix(col, ink * (1. + .45 * hot - .30 * down), smoothstep(w, -w, icon(i, q)) * cap * .94);
+    }
+    if (uKnob.x >= 0.) {
+      vec4 k = ctl(15.); vec2 q = front(rd, k.x, 0.); float r = length(q), a = atan(q.x, q.y), stp = 2.3562 / 5., n = clamp(floor(a / stp + .5), -5., 5.);          // scale on the wood
+      vec2 e = vec2(sin(n * stp), cos(n * stp)); float along = dot(q, e), d = max(abs(along - 2.86) - .17, abs(dot(q, vec2(e.y, -e.x))) - .035);
+      col = mix(col, ink * (((n + 5.) / 10. <= uKnob.x + .005) ? 1. : .34), smoothstep(w, -w, d) * .9);
+      q = front(rd, k.x, k.z); r = length(q); a = (uKnob.x * 2. - 1.) * 2.3562; e = vec2(sin(a), cos(a)); along = dot(q, e); float across = dot(q, vec2(e.y, -e.x));
+      col *= 1. + .28 * uKnob.y * smoothstep(k.y + w, k.y - w, r);
+      d = max(abs(along - 1.30) - .50, abs(across) - .10);
+      col *= 1. - .86 * smoothstep(w, -w, d); col *= 1. + .35 * smoothstep(w, -w, max(abs(along - 1.30) - .50, abs(across - .16) - .03));     // an engraved line, lit along one edge
+    }
+  }
   // ---- steam over the mug
   vec3 M = CAM + rd * (CAM.z - 43.); vec2 s = M.xy - vec2(-29., 8.4);
   if (uSteam > 0. && s.y > -.6 && s.y < 15. && abs(s.x) < 7.) {
@@ -228,6 +265,7 @@ const S = {
   spin: 0, speed: 0, arm: 0, lift: 1.4, artMix: 0, artTo: 0, text: 0,
   lines: null, active: -2, scroll: 0, textDirty: true, slots: [0, 0, 0, 0, 0],
   full: 3,
+  vol: -1, volS: -1, pause: 0, heat: [0, 0, 0, 0, 0], slotHeat: 0, hover: null, pressed: null, pressedAt: 0, hold: 0, volHold: 0,
 };
 const position = () => S.now.pos + (S.now.playing ? (performance.now() - S.at) / 1000 : 0);
 
@@ -318,14 +356,25 @@ async function setCover(cv, id) {
   S.cover = cv; S.coverId = id; const pal = palette(cv); S.glowTo = pal.glow; upload('uLabel', drawLabel(pal, S.now), { srgb: true }); S.full = 2;
 }
 async function onNow(n) {
-  const prev = S.now; S.now = n; S.at = performance.now();
+  const prev = S.now, t = performance.now();
+  if (t < S.hold) n = { ...n, playing: prev.playing };               // a press shows at once; Windows needs a moment to agree
+  if (t > S.volHold) S.vol = n.vol >= 0 ? n.vol / 100 : -1;
+  S.now = n; S.at = t;
   const key = `${n.title}|${n.artist}`, album = n.title ? `${n.album || n.title}|${n.album ? '' : n.artist}` : '';
   if (key !== S.key) {
-    const mine = ++ticket;
+    ticket++;
     if (S.key !== null && S.album && album && album !== S.album && S.heard > 20) shelve(S.cover, S.album);
     if (album !== S.album) S.heard = 0;
     S.key = key; S.album = album; S.artKey = null; source = null; S.textDirty = true; setLines([]); S.changed = performance.now();
-    if (n.title) findLyrics(n, DEMO).then(l => { if (mine === ticket && l) { source = l; setLines(l); } });
+    S.lyricsFor = null;
+  }
+  const length = Math.round(fullLength(n));
+  if (n.title && (S.lyricsFor === null ? t > (S.askAgain || 0) || key !== S.askedKey : Math.abs(length - S.lyricsFor) > 1)) {
+    const mine = ++ticket; S.lyricsFor = length; S.askedKey = key;
+    findLyrics(n, DEMO).then(l => {
+      if (mine !== ticket) return;
+      if (l === undefined) { S.lyricsFor = null; S.askAgain = performance.now() + 8000; } else if (l !== source) { source = l; setLines(l || []); }
+    });
   }
   if (n.playing !== prev.playing) S.full = 2;
   if (n.lyrics !== prev.lyrics) S.textDirty = true;
@@ -340,7 +389,14 @@ async function poll() {
   try { onNow(DEMO ? demoNow(params) : await (await fetch('/api/now')).json()); } catch { S.now = { ...S.now, playing: false }; }
   setTimeout(poll, 700);
 }
-const send = what => fetch('/api/cmd?do=' + what, { method: 'POST', headers: { 'X-Vinyl-Room': '1' } }).then(() => { S.now = { ...S.now, pos: position() }; }).catch(() => { });
+const post = what => DEMO ? demoDo(what) : fetch('/api/cmd?do=' + what, { method: 'POST', headers: { 'X-Vinyl-Room': '1' } }).catch(() => { });
+function send(what) {
+  const t = performance.now();
+  if (what === 'toggle' && S.now.title) { S.now = { ...S.now, pos: position(), playing: !S.now.playing }; S.at = t; S.hold = t + 1500; S.full = 2; }
+  if (what === 'volup' || what === 'voldown') return volume(S.vol + (what === 'volup' ? .05 : -.05));
+  post(what);
+}
+function volume(to) { if (S.vol < 0) return; S.vol = clamp(Math.round(to * 100) / 100, 0, 1); S.volHold = performance.now() + 1200; post('vol&to=' + Math.round(S.vol * 100)); }
 
 // ---------------------------------------------------------------- frame
 let crop = [1, 1, 0, 0];
@@ -391,7 +447,7 @@ function frame(t) {
   { const d = S.artTo - S.artMix; if (d) { S.artMix = clamp(S.artMix + Math.sign(d) * dt / 1.1, 0, 1); full = true; } }
   full = ease('text', S.now.lyrics ? 1 : 0, 3, dt) || full;
   for (let i = 0; i < 5; i++) if (S.slots[i] > 0 && S.slots[i] < 1) { S.slots[i] = Math.min(1, S.slots[i] + dt / .9); full = true; }
-  const words = stepLyrics(dt);
+  const words = stepLyrics(dt), panel = stepPanel(dt);
   if (S.full > 0) { S.full--; full = true; }
 
   gl.viewport(0, 0, canvas.width, canvas.height);
@@ -402,17 +458,53 @@ function frame(t) {
   gl.uniform1f(U('uArtMix'), sm); gl.uniform1f(U('uSpin'), S.spin); gl.uniform1f(U('uTime'), (t / 1000) % 1000); gl.uniform1f(U('uTextOn'), S.text); gl.uniform1f(U('uSteam'), 1);
   gl.uniform3f(U('uArm'), S.arm, S.lift, 0); gl.uniform4f(U('uLyr'), LYRICS.x, LYRICS.y, LYRICS.w, LYRICS.h); gl.uniform4f(U('uShelfR'), SHELF.x, SHELF.y, SHELF.size, SHELF.size + SHELF.gap);
   gl.uniform1fv(U('uSlots'), S.slots.map(s => s <= 0 ? 0 : s * s * (3 - 2 * s)));
+  gl.uniform3fv(U('uBtn'), BUTTONS.flatMap((b, i) => [b.x, b.r, S.heat[i]])); gl.uniform2f(U('uKnob'), S.volS, S.slotHeat); gl.uniform1f(U('uPause'), S.pause);
   if (full) draw(null);
-  else { if (words) draw(rect(WORDS)); if (armMoves) draw(rect(DECK)); else if (S.speed > .01) draw(rect(DISC)); draw(rect(STEAM)); }
+  else { if (panel) draw(rect(FRONT)); if (words) draw(rect(WORDS)); if (armMoves) draw(rect(DECK)); else if (S.speed > .01) draw(rect(DISC)); draw(rect(STEAM)); }
   if (!started) { started = true; canvas.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 1200, easing: 'ease-out' }); }
 }
+
+// ---------------------------------------------------------------- the buttons on the turntable
+const FRONT = box(PANEL.x0, PANEL.x1, PANEL.y0, PANEL.y1, PANEL.z, PANEL.z);
+function control(x, y) {                                             // window fractions, y down -> what is under the pointer
+  const u = x * crop[0] + crop[2], v = (1 - y) * crop[1] + crop[3];
+  const at = (cx, h) => { const d = CAM[2] - PANEL.z - h; return [CAM[0] + (u * 2 - 1) * TX * d - cx, CAM[1] + (SHIFT + (v * 2 - 1) * TY) * d - PANEL.y]; };
+  const b = BUTTONS.find(b => Math.hypot(...at(b.x, b.h)) < b.r + .45); if (b) return { id: b.id };
+  if (S.vol >= 0) {                                                  // the knob: click where the pointer should point, or scroll
+    const [kx, ky] = at(KNOB.x, KNOB.h), [sx, sy] = at(KNOB.x, 0), r = Math.hypot(kx, ky);
+    if (r < KNOB.r) return { id: 'knob', to: r < .7 ? S.vol : clamp(Math.atan2(kx, ky) / 2.3562 / 2 + .5, 0, 1) };
+    if (Math.hypot(sx, sy) < 3.3) return { id: 'knob', to: clamp(Math.atan2(sx, sy) / 2.3562 / 2 + .5, 0, 1) };
+  }
+  return null;
+}
+function pointer(kind, x, y) {
+  const c = kind === 'leave' ? null : control(x, y); S.hover = c?.id ?? null;
+  if (kind === 'louder' || kind === 'softer') { if (c?.id === 'knob' || c?.id === 'volup' || c?.id === 'voldown') volume(S.vol + (kind === 'louder' ? .02 : -.02)); return c; }
+  if (kind === 'down' && c) { S.pressed = c.id; S.pressedAt = performance.now(); if (c.id === 'knob') volume(c.to); else send(c.id); }
+  if (kind === 'up' || kind === 'leave') S.released = true; else if (kind === 'down') S.released = false;
+  return c;
+}
+function stepPanel(dt) {
+  if (S.released && performance.now() - S.pressedAt > 140) S.pressed = null;
+  let moving = false; const go = (v, to, rate) => { if (v === to) return v; moving = true; return Math.abs(to - v) < .004 ? to : v + (to - v) * (1 - Math.exp(-rate * dt)); };
+  BUTTONS.forEach((b, i) => { S.heat[i] = go(S.heat[i], S.pressed === b.id ? 2 : S.hover === b.id ? 1 : 0, 16); });
+  S.slotHeat = go(S.slotHeat, S.hover === 'knob' || S.hover === 'volup' || S.hover === 'voldown' ? 1 : 0, 12);
+  S.pause = go(S.pause, S.now.playing ? 1 : 0, 18); S.volS = S.vol < 0 || S.volS < 0 ? (moving ||= S.volS !== S.vol, S.vol) : go(S.volS, S.vol, 14);
+  return moving;
+}
+// Behind the desktop icons the page gets no mouse of its own, so the app passes it along.
+if (!DEMO) new EventSource('/api/pointer').onmessage = e => { const [kind, x, y] = e.data.split(' '); pointer(kind, +x, +y); };
 
 // ---------------------------------------------------------------- mouse + keys (full-screen window mode)
 const inside = (e, pts) => { const r = rect(pts), s = canvas.width / innerWidth, x = e.clientX * s, y = canvas.height - e.clientY * s; return x > r[0] && x < r[0] + r[2] && y > r[1] && y < r[1] + r[3]; };
 const SLEEVE = box(-61.5, -30.5, 1, 30, 6, 6);
-let idle; addEventListener('pointermove', e => { document.body.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => document.body.classList.add('idle'), 2500); canvas.style.cursor = inside(e, DECK) || inside(e, SLEEVE) ? 'pointer' : ''; });
-addEventListener('click', e => { if (inside(e, DECK)) send('toggle'); else if (inside(e, SLEEVE)) send('next'); });
-addEventListener('keydown', e => { const k = { ' ': 'toggle', ArrowRight: 'next', ArrowLeft: 'prev', l: 'lyrics', L: 'lyrics' }[e.key]; if (k) { e.preventDefault(); send(k); } });
+let idle; addEventListener('pointermove', e => { document.body.classList.remove('idle'); clearTimeout(idle); idle = setTimeout(() => document.body.classList.add('idle'), 2500); const c = pointer('move', e.clientX / innerWidth, e.clientY / innerHeight); canvas.style.cursor = c || inside(e, DECK) || inside(e, SLEEVE) ? 'pointer' : ''; });
+addEventListener('pointerdown', e => { if (e.button === 0) pointer('down', e.clientX / innerWidth, e.clientY / innerHeight); });
+addEventListener('pointerup', e => pointer('up', e.clientX / innerWidth, e.clientY / innerHeight));
+addEventListener('wheel', e => pointer(e.deltaY < 0 ? 'louder' : 'softer', e.clientX / innerWidth, e.clientY / innerHeight), { passive: true });
+document.addEventListener('pointerleave', () => pointer('leave'));
+addEventListener('click', e => { if (control(e.clientX / innerWidth, e.clientY / innerHeight)) return; if (inside(e, DECK)) send('toggle'); else if (inside(e, SLEEVE)) send('next'); });
+addEventListener('keydown', e => { const k = { ' ': 'toggle', ArrowRight: 'next', ArrowLeft: 'prev', ArrowUp: 'volup', ArrowDown: 'voldown', l: 'lyrics', L: 'lyrics' }[e.key]; if (k) { e.preventDefault(); send(k); } });
 addEventListener('resize', () => { S.full = 3; });
 
 // ---------------------------------------------------------------- go

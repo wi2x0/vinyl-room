@@ -9,9 +9,14 @@ export const demoLyrics = [
   [20.5, ''], [24, 'Put the needle where it wants to go'], [29, 'let the kettle find its tune'], [33.5, 'we were never good at leaving'], [38, 'and the last tram left at noon'],
   [44, 'Stay for one more side'], [49, 'stay for one more side'], [55, 'the rain can keep the hour'], [60, 'and the lamp can keep the light'],
 ].map(([t, text]) => ({ t, text }));
-let t0 = performance.now(), covers = [];
+let t0 = performance.now(), covers = [], vol = 60;
+export function demoDo(what) {
+  if (what === 'toggle') window.demoPaused = !(window.demoPaused ?? new URLSearchParams(location.search).has('pause'));
+  else if (what === 'next' || what === 'prev') { window.demoSong = ((window.demoSong ?? 0) + (what === 'next' ? 1 : songs.length - 1)) % songs.length; t0 = performance.now(); }
+  else if (what.startsWith('vol&to=')) vol = +what.slice(7);
+}
 export function demoNow(q) {
   const i = window.demoSong ?? +(q.get('song') || 0), s = songs[i % songs.length]; covers[i] ??= drawFallbackCover(s.title, s.artist);
   const paused = window.demoPaused ?? q.has('pause'); if (paused) t0 += 700;
-  return { ...s, app: 'demo', art: 'demo' + i, cover: covers[i], playing: !paused, pos: (+(q.get('at') || 0) + (performance.now() - t0) / 1000) % s.dur, lyrics: !q.has('nolyrics'), covered: false };
+  return { ...s, app: 'demo', art: 'demo' + i, cover: covers[i], playing: !paused, pos: (+(q.get('at') || 0) + (performance.now() - t0) / 1000) % s.dur, vol, lyrics: !q.has('nolyrics'), covered: false };
 }
