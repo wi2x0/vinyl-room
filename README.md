@@ -1,3 +1,5 @@
+<img src="logo.png" alt="Vinyl Room logo" width="140">
+
 # Your second monitor will thank you for this
 
 **Vinyl Room** is a cozy record player for your second monitor. It follows whatever you play in Spotify on Windows.
