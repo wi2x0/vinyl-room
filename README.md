@@ -21,6 +21,7 @@ Made and tested on Windows 11. It needs Microsoft Edge or Google Chrome. If you 
 - The record spins while music plays, and the tonearm moves across it with the song
 - Buttons on the front of the turntable: previous, play or pause, next, and volume
 - The album cover stands on the desk, and the light behind it takes its colour from the cover
+- Point at the cover and it leans towards your mouse. Click it to turn it over and see the song, artist, album and time on the back
 - Synced lyrics on the wall, including right-to-left languages like Arabic
 - The last five albums you played line up on the shelf
 - Daylight in the day, moonlight at night
@@ -30,13 +31,13 @@ Made and tested on Windows 11. It needs Microsoft Edge or Google Chrome. If you 
 
 Play a song. That's it.
 
-Use the buttons on the front of the turntable to change song, pause, or change Spotify's volume. You can also click around the volume knob or scroll over it. All of this works behind the desktop icons too, so keep icons off the controls.
+Use the buttons on the front of the turntable to change song, pause, or change Spotify's volume. You can also click around the volume knob or scroll over it. Click the album cover to turn it over, and click again to turn it back. All of this works behind the desktop icons too, so keep icons off the controls and the cover.
 
 The volume is Spotify's own level in Windows' volume mixer. Your computer's volume and the slider inside Spotify stay where they are.
 
 Right-click the record icon near the clock to play, pause, skip, pick a monitor, turn lyrics off, start it with Windows, or quit.
 
-In **Full-screen window** mode you can also click the record to play or pause and click the cover to skip. Keys: Space to pause, left and right arrows to change song, up and down arrows for volume, and L for lyrics.
+In **Full-screen window** mode you can also click the record to play or pause. Keys: Space to pause, left and right arrows to change song, up and down arrows for volume, and L for lyrics.
 
 ## Privacy
 
