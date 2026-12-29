@@ -3,9 +3,11 @@
 // and shows it in a chromeless Edge window, either behind the desktop icons or full screen.
 // Written for the C# 5 compiler that ships with Windows, so build.ps1 needs no downloads.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -22,7 +24,7 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("Vinyl Room")]
 [assembly: AssemblyProduct("Vinyl Room")]
-[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.1.0.0")]
 
 namespace VinylRoom
 {
@@ -45,7 +47,7 @@ namespace VinylRoom
                     return 1;
                 }
                 var settings = Settings.Load();
-                var media = new MediaWatcher();
+                var media = new MediaWatcher(settings);
                 media.Start();
                 var server = new Server(root, media, settings, bake);
                 if (!server.Start(serveOnly ? 47820 : 47813))
@@ -72,6 +74,7 @@ namespace VinylRoom
         public string Monitor = "";      // "" = first monitor that is not the main one
         public bool Behind = true;       // behind desktop icons, or a full-screen window
         public bool Lyrics = true;
+        public int Fade = -1;            // Spotify's crossfade in seconds, learned by watching; -1 = not known yet
 
         public static string Dir
         {
@@ -134,6 +137,48 @@ namespace VinylRoom
         string artId = "", trackKey = "";
         DateTime trackSince = DateTime.UtcNow, artRead = DateTime.MinValue;
 
+        readonly Settings settings;
+        public MediaWatcher(Settings settings) { this.settings = settings; }
+
+        // With crossfade on, Spotify reports each song that much shorter than it is, which would match lyrics made for
+        // another version. Right after a skip it shows the full length for a moment, so the difference gives the crossfade.
+        readonly object gate = new object();
+        GlobalSystemMediaTransportControlsSession spotify;
+        double length, place; DateTime lengthAt, placeAt; bool ticking, dropped, check; int plain;
+
+        void Watch(GlobalSystemMediaTransportControlsSession s)
+        {
+            if (s == null) { spotify = null; return; }
+            if (spotify == null)
+            {
+                spotify = s; length = 0;
+                s.TimelinePropertiesChanged += delegate(GlobalSystemMediaTransportControlsSession from, TimelinePropertiesChangedEventArgs e) { try { Measure(from); } catch (Exception ex) { Debug.WriteLine(ex); } };
+            }
+            lock (gate)
+                if (check && (DateTime.UtcNow - lengthAt).TotalSeconds > 1.5) { check = false; if (!dropped && ++plain >= 2) Learn(0); }
+        }
+        void Measure(GlobalSystemMediaTransportControlsSession s)
+        {
+            var t = s.GetTimelineProperties(); bool playing = IsPlaying(s); var now = DateTime.UtcNow;
+            lock (gate)
+            {
+                double len = (t.EndTime - t.StartTime).TotalSeconds, drop = length - len, whole = Math.Round(drop);
+                if (Math.Abs(drop) > .01 && len > 0)
+                {
+                    if ((now - lengthAt).TotalSeconds < 1 && whole >= 1 && whole <= 12 && Math.Abs(drop - whole) < .02) { dropped = true; plain = 0; Learn((int)whole); }
+                    else
+                    {
+                        // Only a song that was left early shows its full length; one that ended by itself says nothing.
+                        double left = place + (ticking ? (now - placeAt).TotalSeconds : 0);
+                        dropped = false; check = length > 0 && left < length - 4;
+                    }
+                    length = len; lengthAt = now;
+                }
+                place = (t.Position - t.StartTime).TotalSeconds; placeAt = now; ticking = playing;
+            }
+        }
+        void Learn(int seconds) { if (settings.Fade != seconds) { settings.Fade = seconds; settings.Save(); } }
+
         public Track Current { get { return current; } }
         public byte[] Art(string id) { return id == artId ? art : null; }
 
@@ -154,6 +199,7 @@ namespace VinylRoom
             }
         }
 
+        static bool IsSpotify(GlobalSystemMediaTransportControlsSession s) { return (s.SourceAppUserModelId ?? "").IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0; }
         static bool IsPlaying(GlobalSystemMediaTransportControlsSession s)
         {
             var info = s.GetPlaybackInfo();
@@ -170,7 +216,9 @@ namespace VinylRoom
 
         async Task Tick(GlobalSystemMediaTransportControlsSessionManager mgr)
         {
-            var pick = mgr.GetSessions().OrderByDescending(s => Score(s)).FirstOrDefault();
+            var all = mgr.GetSessions();
+            Watch(all.FirstOrDefault(IsSpotify));
+            var pick = all.OrderByDescending(s => Score(s)).FirstOrDefault();
             session = pick;
             if (pick == null) { trackKey = ""; current = new Track(); return; }
 
@@ -227,6 +275,123 @@ namespace VinylRoom
         }
     }
 
+    // ---------------------------------------------------------------- Spotify's volume, its own slider in Windows' volume mixer
+    static class Volume                                 // (the computer's volume is left alone)
+    {
+        [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class DeviceEnumerator { }
+        [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDeviceEnumerator
+        {
+            [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IDevices list);
+        }
+        [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDevices
+        {
+            [PreserveSig] int GetCount(out int n);
+            [PreserveSig] int Item(int i, out IDevice device);
+        }
+        [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDevice
+        {
+            [PreserveSig] int Activate(ref Guid iid, int context, IntPtr args, [MarshalAs(UnmanagedType.IUnknown)] out object made);
+        }
+        [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface ISessionManager
+        {
+            [PreserveSig] int GetAudioSessionControl(IntPtr id, int flags, out IntPtr made);
+            [PreserveSig] int GetSimpleAudioVolume(IntPtr id, int flags, out IntPtr made);
+            [PreserveSig] int GetSessionEnumerator(out ISessions list);
+        }
+        [ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface ISessions
+        {
+            [PreserveSig] int GetCount(out int n);
+            [PreserveSig] int GetSession(int i, [MarshalAs(UnmanagedType.IUnknown)] out object session);
+        }
+        [ComImport, Guid("BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface ISession
+        {
+            [PreserveSig] int GetState(out int state);
+            [PreserveSig] int GetDisplayName(out IntPtr name);
+            [PreserveSig] int SetDisplayName(IntPtr name, IntPtr context);
+            [PreserveSig] int GetIconPath(out IntPtr path);
+            [PreserveSig] int SetIconPath(IntPtr path, IntPtr context);
+            [PreserveSig] int GetGroupingParam(out Guid group);
+            [PreserveSig] int SetGroupingParam(IntPtr group, IntPtr context);
+            [PreserveSig] int RegisterAudioSessionNotification(IntPtr n);
+            [PreserveSig] int UnregisterAudioSessionNotification(IntPtr n);
+            [PreserveSig] int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+        }
+        [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface ISimpleVolume
+        {
+            [PreserveSig] int SetMasterVolume(float level, ref Guid context);
+            [PreserveSig] int GetMasterVolume(out float level);
+            [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
+            [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+        }
+
+        // Asked for fresh each time, so it follows Spotify from speakers to headphones. The one making sound comes first.
+        static List<ISimpleVolume> Spotify()
+        {
+            var found = new List<ISimpleVolume>(); IDevices devices; int n;
+            if (((IDeviceEnumerator)new DeviceEnumerator()).EnumAudioEndpoints(0, 1, out devices) != 0 || devices.GetCount(out n) != 0) return found;
+            for (int i = 0; i < n; i++)
+            {
+                IDevice device; object made; ISessions sessions; int count; var iid = typeof(ISessionManager).GUID;
+                if (devices.Item(i, out device) != 0 || device.Activate(ref iid, 23, IntPtr.Zero, out made) != 0) continue;
+                if (((ISessionManager)made).GetSessionEnumerator(out sessions) != 0 || sessions.GetCount(out count) != 0) continue;
+                for (int k = 0; k < count; k++)
+                {
+                    object one; string id; int state;
+                    if (sessions.GetSession(k, out one) != 0) continue;
+                    var s = one as ISession; var v = one as ISimpleVolume;
+                    if (s == null || v == null || s.GetSessionIdentifier(out id) != 0 || id == null || s.GetState(out state) != 0 || state == 2) continue;
+                    if (id.IndexOf("\\spotify.exe", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (state == 1) found.Insert(0, v); else found.Add(v);
+                }
+            }
+            return found;
+        }
+
+        // Spotify can let go of the sound device while it is paused. Then the last level still shows, and a change waits for it.
+        static readonly object gate = new object();
+        static int last = -1, waiting = -1;
+
+        public static int Get()                         // 0 to 100, or -1 when Spotify is not there
+        {
+            try
+            {
+                lock (gate)
+                {
+                    var all = Spotify(); float level; bool mute;
+                    if (all.Count == 0)
+                    {
+                        if (Process.GetProcessesByName("Spotify").Length == 0) last = waiting = -1;
+                        return waiting >= 0 ? waiting : last;
+                    }
+                    if (waiting >= 0) { Put(all, waiting); waiting = -1; }
+                    if (all[0].GetMasterVolume(out level) != 0) return last;
+                    return last = all[0].GetMute(out mute) == 0 && mute ? 0 : (int)Math.Round(level * 100);
+                }
+            }
+            catch (Exception ex) { Debug.WriteLine(ex); return -1; }
+        }
+        public static void Set(int percent)
+        {
+            lock (gate)
+            {
+                percent = Math.Max(0, Math.Min(100, percent));
+                var all = Spotify();
+                if (all.Count == 0) waiting = percent; else { waiting = -1; Put(all, percent); }
+            }
+        }
+        static void Put(List<ISimpleVolume> all, int percent)
+        {
+            var none = Guid.Empty;
+            foreach (var v in all) { v.SetMasterVolume(percent / 100f, ref none); if (percent > 0) v.SetMute(false, ref none); }
+        }
+    }
     // ---------------------------------------------------------------- local web server
     class Server
     {
@@ -286,9 +451,11 @@ namespace VinylRoom
                 {
                     string what = c.Request.QueryString["do"] ?? "";
                     if (what == "lyrics") { settings.Lyrics = !settings.Lyrics; settings.Save(); }
+                    else if (what == "vol") { int to; if (int.TryParse(c.Request.QueryString["to"], out to)) Volume.Set(to); }
                     else media.Command(what).Wait(2000);
                     c.Response.StatusCode = 204;
                 }
+                else if (path == "/api/pointer") PointerStream(c);
                 else if (bake && path.StartsWith("/bake/") && c.Request.HttpMethod == "POST")
                 {
                     string name = path.Substring(6);
@@ -306,6 +473,34 @@ namespace VinylRoom
             finally { try { c.Response.Close(); } catch { } }
         }
 
+        // Behind the desktop icons the page never sees the mouse, so the tray app sends it here as a live stream.
+        readonly List<BlockingCollection<string>> pages = new List<BlockingCollection<string>>();
+        public void Pointer(string kind, double x, double y)
+        {
+            string line = string.Format(CultureInfo.InvariantCulture, "data: {0} {1:0.#####} {2:0.#####}\n\n", kind, x, y);
+            lock (pages) foreach (var p in pages) p.TryAdd(line);
+        }
+        void PointerStream(HttpListenerContext c)
+        {
+            var mine = new BlockingCollection<string>(64);
+            lock (pages) pages.Add(mine);
+            try
+            {
+                c.Response.ContentType = "text/event-stream";
+                c.Response.SendChunked = true;
+                string line = ": hello\n\n";
+                while (http.IsListening)
+                {
+                    var b = Encoding.ASCII.GetBytes(line);
+                    c.Response.OutputStream.Write(b, 0, b.Length);
+                    c.Response.OutputStream.Flush();
+                    if (!mine.TryTake(out line, 15000)) line = ": still here\n\n";
+                }
+            }
+            catch (HttpListenerException) { }          // the page went away
+            finally { lock (pages) pages.Remove(mine); }
+        }
+
         object Now()
         {
             var t = media.Current;
@@ -314,7 +509,8 @@ namespace VinylRoom
             {
                 title = t.Title, artist = t.Artist, album = t.Album, app = t.App, art = t.Art,
                 playing = t.Playing, pos = Math.Round(pos, 3), dur = Math.Round(t.Dur, 3),
-                lyrics = settings.Lyrics, covered = Covered
+                fade = t.App.IndexOf("spotify", StringComparison.OrdinalIgnoreCase) >= 0 ? settings.Fade : 0,
+                lyrics = settings.Lyrics, covered = Covered, vol = Volume.Get()
             };
         }
 
@@ -347,7 +543,8 @@ namespace VinylRoom
         readonly Settings settings; readonly MediaWatcher media; readonly Server server;
         readonly NotifyIcon icon;
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-        Process browser; IntPtr hwnd; DateTime launched; bool placed; int relaunches;
+        readonly DesktopMouse mouse;
+        Process browser; IntPtr hwnd; DateTime launched; bool placed, pointing; int relaunches; Rectangle area;
 
         public Tray(Settings settings, MediaWatcher media, Server server)
         {
@@ -357,6 +554,7 @@ namespace VinylRoom
             BuildMenu();
             SystemEvents.DisplaySettingsChanged += OnDisplays;
             Launch();
+            mouse = new DesktopMouse(OnMouse);
             timer.Interval = 250;
             timer.Tick += delegate { Tick(); };
             timer.Start();
@@ -448,6 +646,28 @@ namespace VinylRoom
             }
             if (!placed) { Place(); placed = true; }
             server.Covered = IsCovered();
+            OnMouse("move");
+        }
+
+        // Passes the mouse to the scene, but only while it is on the bare desktop in front of it.
+        void OnMouse(string kind)
+        {
+            Native.POINT p; Native.GetCursorPos(out p);
+            bool over = settings.Behind && placed && !server.Covered && area.Contains(p.X, p.Y) && OnDesktop(p);
+            if (over)
+            {
+                if (kind == "down" && DesktopMouse.OnIcon(p)) return;
+                server.Pointer(kind, (p.X - area.X + .5) / area.Width, (p.Y - area.Y + .5) / area.Height);
+            }
+            else if (pointing) server.Pointer("leave", 0, 0);
+            pointing = over;
+        }
+        bool OnDesktop(Native.POINT p)
+        {
+            IntPtr h = Native.WindowFromPoint(p);
+            if (h == hwnd || Native.IsChild(hwnd, h)) return false;       // the page gets this one by itself
+            string cls = Native.Class(Native.GetAncestor(h, 2));
+            return cls == "Progman" || cls == "WorkerW";
         }
 
         IntPtr FindScene()
@@ -463,7 +683,7 @@ namespace VinylRoom
 
         void Place()
         {
-            var b = settings.PickScreen().Bounds;
+            var b = area = settings.PickScreen().Bounds;
             if (!settings.Behind || !Desktop.Attach(hwnd, b))
                 Native.SetWindowPos(hwnd, IntPtr.Zero, b.X, b.Y, b.Width, b.Height, 0x0004 | 0x0010 | 0x0020);
         }
@@ -500,6 +720,7 @@ namespace VinylRoom
         void Quit()
         {
             timer.Stop();
+            if (mouse != null) mouse.DestroyHandle();
             SystemEvents.DisplaySettingsChanged -= OnDisplays;
             CloseScene();
             icon.Visible = false;
@@ -510,6 +731,48 @@ namespace VinylRoom
         {
             using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"))
                 return new Icon(s, SystemInformation.SmallIconSize);
+        }
+    }
+
+    // ---------------------------------------------------------------- hearing the mouse from behind the desktop icons
+    class DesktopMouse : NativeWindow
+    {
+        readonly Action<string> heard;
+        readonly IntPtr buffer = Marshal.AllocHGlobal(128);
+        int lastMove;
+
+        public DesktopMouse(Action<string> heard)
+        {
+            this.heard = heard;
+            CreateHandle(new CreateParams { Parent = new IntPtr(-3) });          // a window that is never shown
+            var d = new Native.RAWINPUTDEVICE { Page = 1, Usage = 2, Flags = 0x100, Window = Handle };
+            Native.RegisterRawInputDevices(ref d, 1, Marshal.SizeOf(typeof(Native.RAWINPUTDEVICE)));
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x00FF)
+            {
+                int size = 128;
+                if (Native.GetRawInputData(m.LParam, 0x10000003, buffer, ref size, 24) > 0 && Marshal.ReadInt32(buffer) == 0)
+                {
+                    int buttons = Marshal.ReadInt16(buffer, 28);
+                    if ((buttons & 1) != 0) heard("down");
+                    if ((buttons & 2) != 0) heard("up");
+                    if ((buttons & 0x400) != 0) heard(Marshal.ReadInt16(buffer, 30) > 0 ? "louder" : "softer");
+                    int now = Environment.TickCount;
+                    if (buttons == 0 && unchecked(now - lastMove) > 30) { lastMove = now; heard("move"); }
+                }
+            }
+            base.WndProc(ref m);
+        }
+
+        // A click on a desktop icon belongs to the icon.
+        public static bool OnIcon(Native.POINT p)
+        {
+            object acc, child;
+            try { return Native.AccessibleObjectFromPoint(p, out acc, out child) == 0 && child is int && (int)child != 0; }
+            catch { return false; }
         }
     }
 
@@ -585,6 +848,14 @@ namespace VinylRoom
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint ms, out IntPtr r);
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfo(uint a, uint b, string c, uint f);
+        [StructLayout(LayoutKind.Sequential)] public struct RAWINPUTDEVICE { public ushort Page, Usage; public int Flags; public IntPtr Window; }
+        [DllImport("user32.dll")] public static extern bool RegisterRawInputDevices(ref RAWINPUTDEVICE d, int n, int size);
+        [DllImport("user32.dll")] public static extern int GetRawInputData(IntPtr h, int what, IntPtr data, ref int size, int header);
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+        [DllImport("user32.dll")] public static extern bool IsChild(IntPtr parent, IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint f);
+        [DllImport("oleacc.dll")] public static extern int AccessibleObjectFromPoint(POINT p, [MarshalAs(UnmanagedType.IUnknown)] out object acc, [MarshalAs(UnmanagedType.Struct)] out object child);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int n);
         public static string Class(IntPtr h) { var s = new StringBuilder(128); GetClassName(h, s, 128); return s.ToString(); }
         public static string Text(IntPtr h) { var s = new StringBuilder(256); GetWindowText(h, s, 256); return s.ToString(); }
