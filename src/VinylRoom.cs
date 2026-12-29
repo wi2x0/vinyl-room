@@ -24,7 +24,7 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("Vinyl Room")]
 [assembly: AssemblyProduct("Vinyl Room")]
-[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
 
 namespace VinylRoom
 {
@@ -459,7 +459,7 @@ namespace VinylRoom
                 else if (bake && path.StartsWith("/bake/") && c.Request.HttpMethod == "POST")
                 {
                     string name = path.Substring(6);
-                    if (!new[] { "lamp.png", "glow.png", "window.png", "mask.png", "meta.json" }.Contains(name)) { c.Response.StatusCode = 400; }
+                    if (!new[] { "lamp.png", "glow.png", "window.png", "mask.png", "bare.png", "meta.json" }.Contains(name)) { c.Response.StatusCode = 400; }
                     else
                     {
                         Directory.CreateDirectory(Path.Combine(root, "assets"));
