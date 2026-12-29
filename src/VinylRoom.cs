@@ -6,7 +6,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -23,7 +22,7 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("Vinyl Room")]
 [assembly: AssemblyProduct("Vinyl Room")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
 
 namespace VinylRoom
 {
@@ -353,7 +352,7 @@ namespace VinylRoom
         public Tray(Settings settings, MediaWatcher media, Server server)
         {
             this.settings = settings; this.media = media; this.server = server;
-            icon = new NotifyIcon { Icon = DrawIcon(), Text = Title, Visible = true, ContextMenuStrip = new ContextMenuStrip() };
+            icon = new NotifyIcon { Icon = LoadIcon(), Text = Title, Visible = true, ContextMenuStrip = new ContextMenuStrip() };
             icon.ContextMenuStrip.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) { BuildMenu(); e.Cancel = false; };
             BuildMenu();
             SystemEvents.DisplaySettingsChanged += OnDisplays;
@@ -507,19 +506,10 @@ namespace VinylRoom
             ExitThread();
         }
 
-        static Icon DrawIcon()
+        static Icon LoadIcon()
         {
-            using (var bmp = new Bitmap(32, 32))
-            using (var g = Graphics.FromImage(bmp))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillEllipse(new SolidBrush(Color.FromArgb(24, 22, 22)), 1, 1, 30, 30);
-                g.DrawEllipse(new Pen(Color.FromArgb(120, 112, 104), 1.4f), 1, 1, 29.5f, 29.5f);
-                g.DrawEllipse(new Pen(Color.FromArgb(70, 66, 62), 1f), 5, 5, 22, 22);
-                g.FillEllipse(new SolidBrush(Color.FromArgb(232, 146, 62)), 10, 10, 12, 12);
-                g.FillEllipse(Brushes.Black, 14.5f, 14.5f, 3, 3);
-                return Icon.FromHandle(bmp.GetHicon());
-            }
+            using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("icon.ico"))
+                return new Icon(s, SystemInformation.SmallIconSize);
         }
     }
 
