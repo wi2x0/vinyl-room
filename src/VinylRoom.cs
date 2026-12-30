@@ -25,7 +25,7 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("Vinyl Room")]
 [assembly: AssemblyProduct("Vinyl Room")]
-[assembly: AssemblyVersion("1.3.0.0")]       // the updater compares this with the release's tag, so they must match
+[assembly: AssemblyVersion("1.4.0.0")]       // the updater compares this with the release's tag, so they must match
 
 namespace VinylRoom
 {
