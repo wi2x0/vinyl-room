@@ -370,7 +370,8 @@ S.activeSoft = 0;
 function stepLyrics(dt) {
   let moving = false;
   if (layout.length) {
-    const t = position() + .15; let a = -1; for (let i = 0; i < layout.length && layout[i].t <= t; i++) a = i;
+    // The sound is heard .2 s after the position Spotify gives, and a line takes about .15 s to slide in.
+    const t = position() - .05; let a = -1; for (let i = 0; i < layout.length && layout[i].t <= t; i++) a = i;
     const jump = S.active === -2; S.active = a;
     const ty = a < 0 ? -textCv.height * .02 : layout[a].y, k = jump ? 1 : 1 - Math.exp(-dt * 6.5);
     if (Math.abs(ty - S.scroll) > .25 || Math.abs(a - S.activeSoft) > .004) { S.scroll = lerp(S.scroll, ty, k); S.activeSoft = lerp(S.activeSoft, a, k); moving = true; }
