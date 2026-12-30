@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Reflection;
@@ -24,7 +25,7 @@ using Windows.Storage.Streams;
 
 [assembly: AssemblyTitle("Vinyl Room")]
 [assembly: AssemblyProduct("Vinyl Room")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]       // the updater compares this with the release's tag, so they must match
 
 namespace VinylRoom
 {
@@ -36,10 +37,14 @@ namespace VinylRoom
             Native.SetProcessDpiAwarenessContext(new IntPtr(-4));
             bool serveOnly = args.Contains("--serve");
             bool bake = args.Contains("--bake");
+            bool updated = args.Contains("--updated");
             bool first;
             using (var mutex = new Mutex(true, serveOnly ? "VinylRoom.Serve" : "VinylRoom.App", out first))
             {
+                if (!first && updated)                             // the version before this one is still closing
+                    try { first = mutex.WaitOne(60000); } catch (AbandonedMutexException) { first = true; }
                 if (!first) return 0;
+                if (!serveOnly) Updater.Tidy();
                 string root = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "web");
                 if (!File.Exists(Path.Combine(root, "index.html")))
                 {
@@ -60,8 +65,14 @@ namespace VinylRoom
                     Thread.Sleep(Timeout.Infinite);
                     return 0;
                 }
+                if (!settings.VolumeMoved)
+                    new Thread(delegate()
+                    {
+                        while (!Volume.TakeOver()) Thread.Sleep(5000);
+                        settings.VolumeMoved = true; settings.Save();
+                    }) { IsBackground = true }.Start();
                 Application.EnableVisualStyles();
-                Application.Run(new Tray(settings, media, server));
+                Application.Run(new Tray(settings, media, server, updated));
                 server.Stop();
             }
             return 0;
@@ -75,6 +86,9 @@ namespace VinylRoom
         public bool Behind = true;       // behind desktop icons, or a full-screen window
         public bool Lyrics = true;
         public int Fade = -1;            // Spotify's crossfade in seconds, learned by watching; -1 = not known yet
+        public bool Updates = true;      // ask GitHub once a day whether there is a newer version
+        public string Told = "";         // the newest version already announced, so it is only announced once
+        public bool VolumeMoved;         // Spotify's own level has been handed over to the computer's volume, see Volume.TakeOver
 
         public static string Dir
         {
@@ -85,7 +99,7 @@ namespace VinylRoom
         public static Settings Load()
         {
             try { return new JavaScriptSerializer().Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new Settings(); }
-            catch { return new Settings(); }
+            catch { return new Settings { VolumeMoved = true }; }          // first time here: nothing to hand over
         }
         public void Save()
         {
@@ -275,14 +289,15 @@ namespace VinylRoom
         }
     }
 
-    // ---------------------------------------------------------------- Spotify's volume, its own slider in Windows' volume mixer
-    static class Volume                                 // (the computer's volume is left alone)
+    // ---------------------------------------------------------------- the computer's volume, the one behind the speaker icon near the clock
+    static class Volume
     {
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class DeviceEnumerator { }
         [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IDeviceEnumerator
         {
             [PreserveSig] int EnumAudioEndpoints(int flow, int mask, out IDevices list);
+            [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IDevice device);
         }
         [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IDevices
@@ -295,6 +310,61 @@ namespace VinylRoom
         {
             [PreserveSig] int Activate(ref Guid iid, int context, IntPtr args, [MarshalAs(UnmanagedType.IUnknown)] out object made);
         }
+        [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IDeviceVolume
+        {
+            [PreserveSig] int RegisterControlChangeNotify(IntPtr n);
+            [PreserveSig] int UnregisterControlChangeNotify(IntPtr n);
+            [PreserveSig] int GetChannelCount(out int n);
+            [PreserveSig] int SetMasterVolumeLevel(float db, ref Guid context);
+            [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid context);
+            [PreserveSig] int GetMasterVolumeLevel(out float db);
+            [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+            [PreserveSig] int SetChannelVolumeLevel(int channel, float db, ref Guid context);
+            [PreserveSig] int SetChannelVolumeLevelScalar(int channel, float level, ref Guid context);
+            [PreserveSig] int GetChannelVolumeLevel(int channel, out float db);
+            [PreserveSig] int GetChannelVolumeLevelScalar(int channel, out float level);
+            [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid context);
+            [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+            [PreserveSig] int GetVolumeStepInfo(out int step, out int steps);
+            [PreserveSig] int VolumeStepUp(ref Guid context);
+            [PreserveSig] int VolumeStepDown(ref Guid context);
+            [PreserveSig] int QueryHardwareSupport(out int mask);
+            [PreserveSig] int GetVolumeRange(out float min, out float max, out float step);
+        }
+
+        static T Open<T>(IDevice device) where T : class
+        {
+            object made; var iid = typeof(T).GUID;
+            return device.Activate(ref iid, 23, IntPtr.Zero, out made) == 0 ? made as T : null;
+        }
+        // Asked for fresh each time, so it follows the sound from speakers to headphones.
+        static IDeviceVolume Speakers()
+        {
+            IDevice device;
+            return ((IDeviceEnumerator)new DeviceEnumerator()).GetDefaultAudioEndpoint(0, 1, out device) == 0 ? Open<IDeviceVolume>(device) : null;
+        }
+
+        public static int Get()                         // 0 to 100, or -1 when there is nothing to play sound on
+        {
+            try
+            {
+                var v = Speakers(); float level; bool mute;
+                if (v == null || v.GetMasterVolumeLevelScalar(out level) != 0) return -1;
+                return v.GetMute(out mute) == 0 && mute ? 0 : (int)Math.Round(level * 100);
+            }
+            catch (Exception ex) { Debug.WriteLine(ex); return -1; }
+        }
+        public static void Set(int percent)
+        {
+            var v = Speakers(); var none = Guid.Empty;
+            if (v == null) return;
+            percent = Math.Max(0, Math.Min(100, percent));
+            v.SetMasterVolumeLevelScalar(percent / 100f, ref none);
+            if (percent > 0) v.SetMute(false, ref none);
+        }
+
+        // ---- Versions 1.1 and 1.2 turned down Spotify alone, in Windows' volume mixer. Left there, it would stay quiet however far the knob is turned.
         [ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface ISessionManager
         {
@@ -323,7 +393,7 @@ namespace VinylRoom
             [PreserveSig] int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
         }
         [ComImport, Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        interface ISimpleVolume
+        interface ISessionVolume
         {
             [PreserveSig] int SetMasterVolume(float level, ref Guid context);
             [PreserveSig] int GetMasterVolume(out float level);
@@ -331,67 +401,38 @@ namespace VinylRoom
             [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
         }
 
-        // Asked for fresh each time, so it follows Spotify from speakers to headphones. The one making sound comes first.
-        static List<ISimpleVolume> Spotify()
+        // Puts Spotify back to 100 in the mixer and lowers the computer by the same amount first, so the music never gets louder.
+        // False while Spotify is not there yet.
+        public static bool TakeOver()
         {
-            var found = new List<ISimpleVolume>(); IDevices devices; int n;
-            if (((IDeviceEnumerator)new DeviceEnumerator()).EnumAudioEndpoints(0, 1, out devices) != 0 || devices.GetCount(out n) != 0) return found;
+            IDevices devices; int n; bool found = false; var none = Guid.Empty;
+            if (((IDeviceEnumerator)new DeviceEnumerator()).EnumAudioEndpoints(0, 1, out devices) != 0 || devices.GetCount(out n) != 0) return false;
             for (int i = 0; i < n; i++)
             {
-                IDevice device; object made; ISessions sessions; int count; var iid = typeof(ISessionManager).GUID;
-                if (devices.Item(i, out device) != 0 || device.Activate(ref iid, 23, IntPtr.Zero, out made) != 0) continue;
-                if (((ISessionManager)made).GetSessionEnumerator(out sessions) != 0 || sessions.GetCount(out count) != 0) continue;
+                IDevice device; ISessions sessions; int count; float loudest = 0; var low = new List<ISessionVolume>();
+                if (devices.Item(i, out device) != 0) continue;
+                var manager = Open<ISessionManager>(device); var main = Open<IDeviceVolume>(device);
+                if (manager == null || main == null || manager.GetSessionEnumerator(out sessions) != 0 || sessions.GetCount(out count) != 0) continue;
                 for (int k = 0; k < count; k++)
                 {
-                    object one; string id; int state;
+                    object one; string id; int state; float level; bool mute;
                     if (sessions.GetSession(k, out one) != 0) continue;
-                    var s = one as ISession; var v = one as ISimpleVolume;
+                    var s = one as ISession; var v = one as ISessionVolume;
                     if (s == null || v == null || s.GetSessionIdentifier(out id) != 0 || id == null || s.GetState(out state) != 0 || state == 2) continue;
-                    if (id.IndexOf("\\spotify.exe", StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    if (state == 1) found.Insert(0, v); else found.Add(v);
+                    if (id.IndexOf("\\spotify.exe", StringComparison.OrdinalIgnoreCase) < 0 || v.GetMasterVolume(out level) != 0) continue;
+                    found = true; low.Add(v); loudest = Math.Max(loudest, v.GetMute(out mute) == 0 && mute ? 0 : level);
                 }
+                if (low.Count == 0 || loudest > .995f) continue;
+                float db, min, max, step;
+                if (main.GetMasterVolumeLevel(out db) != 0 || main.GetVolumeRange(out min, out max, out step) != 0) continue;
+                // someone who had Spotify at 0 gets it back quietly, not with the whole computer silent
+                if (main.SetMasterVolumeLevel((float)Math.Max(min, db + 20 * Math.Log10(Math.Max(loudest, .05))), ref none) != 0) continue;
+                foreach (var v in low) { v.SetMasterVolume(1, ref none); v.SetMute(false, ref none); }
             }
             return found;
         }
-
-        // Spotify can let go of the sound device while it is paused. Then the last level still shows, and a change waits for it.
-        static readonly object gate = new object();
-        static int last = -1, waiting = -1;
-
-        public static int Get()                         // 0 to 100, or -1 when Spotify is not there
-        {
-            try
-            {
-                lock (gate)
-                {
-                    var all = Spotify(); float level; bool mute;
-                    if (all.Count == 0)
-                    {
-                        if (Process.GetProcessesByName("Spotify").Length == 0) last = waiting = -1;
-                        return waiting >= 0 ? waiting : last;
-                    }
-                    if (waiting >= 0) { Put(all, waiting); waiting = -1; }
-                    if (all[0].GetMasterVolume(out level) != 0) return last;
-                    return last = all[0].GetMute(out mute) == 0 && mute ? 0 : (int)Math.Round(level * 100);
-                }
-            }
-            catch (Exception ex) { Debug.WriteLine(ex); return -1; }
-        }
-        public static void Set(int percent)
-        {
-            lock (gate)
-            {
-                percent = Math.Max(0, Math.Min(100, percent));
-                var all = Spotify();
-                if (all.Count == 0) waiting = percent; else { waiting = -1; Put(all, percent); }
-            }
-        }
-        static void Put(List<ISimpleVolume> all, int percent)
-        {
-            var none = Guid.Empty;
-            foreach (var v in all) { v.SetMasterVolume(percent / 100f, ref none); if (percent > 0) v.SetMute(false, ref none); }
-        }
     }
+
     // ---------------------------------------------------------------- local web server
     class Server
     {
@@ -536,6 +577,163 @@ namespace VinylRoom
         }
     }
 
+    // ---------------------------------------------------------------- updates
+    class Release { public string Name, Url, Sha256; public Version Version; public long Size; }
+
+    // Asks GitHub for the newest release and, when the user says so, puts it in place of this one.
+    static class Updater
+    {
+        const string Latest = "https://api.github.com/repos/wi2x0/vinyl-room/releases/latest";
+        const string Downloads = "https://github.com/wi2x0/vinyl-room/releases/download/";
+        public const string Page = "https://github.com/wi2x0/vinyl-room/releases/latest";
+        const string Exe = "VinylRoom.exe";
+        static readonly string Home = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory);
+        static readonly string Work = Path.Combine(Home, ".update"), Old = Path.Combine(Work, "old");
+        static readonly object gate = new object();
+        static bool closing;
+
+        static Version Full(Version v) { return new Version(v.Major, v.Minor, Math.Max(v.Build, 0), Math.Max(v.Revision, 0)); }
+        public static Version Current { get { return Full(Assembly.GetExecutingAssembly().GetName().Version); } }
+
+        static HttpWebResponse Open(string url)
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            var q = (HttpWebRequest)WebRequest.Create(url);
+            q.UserAgent = "VinylRoom"; q.Timeout = 20000; q.ReadWriteTimeout = 30000;
+            return (HttpWebResponse)q.GetResponse();
+        }
+
+        // The newest release if it is newer than this one, or null.
+        public static Release Find()
+        {
+            string json;
+            using (var r = Open(Latest)) using (var s = new StreamReader(r.GetResponseStream(), Encoding.UTF8)) json = s.ReadToEnd();
+            var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            string name = ((string)d["tag_name"]).TrimStart('v');
+            Version v;
+            if (!Version.TryParse(name, out v) || Full(v) <= Current) return null;
+            foreach (var a in ((System.Collections.IEnumerable)d["assets"]).OfType<Dictionary<string, object>>())
+            {
+                string url = a["browser_download_url"] as string ?? "", sha = a.ContainsKey("digest") ? a["digest"] as string ?? "" : "";
+                if (a["name"] as string == "VinylRoom-" + name + ".zip" && url.StartsWith(Downloads, StringComparison.Ordinal) && sha.StartsWith("sha256:"))
+                    return new Release { Name = name, Url = url, Sha256 = sha.Substring(7), Version = Full(v), Size = Convert.ToInt64(a["size"]) };
+            }
+            return null;
+        }
+
+        // Downloads and checks the new version, swaps the files, and starts it. If anything goes wrong, everything is put back.
+        public static void Install(Release to)
+        {
+            Clear();
+            Directory.CreateDirectory(Work);
+            try
+            {
+                string zip = Path.Combine(Work, "new.zip"), fresh = Path.Combine(Work, "new") + Path.DirectorySeparatorChar;
+                Download(to, zip);
+                Unpack(zip, fresh);
+                var app = AssemblyName.GetAssemblyName(Path.Combine(fresh, Exe));
+                if (app.Name != "VinylRoom" || Full(app.Version) != to.Version || !File.Exists(Path.Combine(fresh, "web", "index.html")))
+                    throw new InvalidDataException("This is not Vinyl Room " + to.Name + ".");
+                lock (gate)
+                {
+                    if (closing) throw new OperationCanceledException();
+                    Swap(fresh);
+                }
+            }
+            catch { try { Clear(); } catch { } throw; }
+        }
+
+        static void Download(Release to, string file)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            using (var r = Open(to.Url)) using (var from = r.GetResponseStream()) using (var f = File.Create(file))
+            {
+                var b = new byte[81920]; long total = 0; int n;
+                while ((n = from.Read(b, 0, b.Length)) > 0)
+                {
+                    if ((total += n) > to.Size) break;
+                    f.Write(b, 0, n); sha.TransformBlock(b, 0, n, null, 0);
+                }
+                sha.TransformFinalBlock(b, 0, 0);
+                if (total != to.Size || !BitConverter.ToString(sha.Hash).Replace("-", "").Equals(to.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("The download does not match what GitHub lists.");
+            }
+        }
+
+        static void Unpack(string zip, string fresh)
+        {
+            using (var z = ZipFile.OpenRead(zip))
+                foreach (var e in z.Entries)
+                {
+                    int top = e.FullName.IndexOf('/');                    // everything sits in one folder, "Vinyl Room/"
+                    if (top < 0 || e.FullName.EndsWith("/")) continue;
+                    string to = Path.GetFullPath(Path.Combine(fresh, e.FullName.Substring(top + 1).Replace('/', Path.DirectorySeparatorChar)));
+                    if (!to.StartsWith(fresh, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("A file points outside the folder.");
+                    Directory.CreateDirectory(Path.GetDirectoryName(to));
+                    e.ExtractToFile(to);
+                }
+        }
+
+        // A running program cannot be overwritten, but it can be moved aside. The program itself goes last: once it has moved, the update is complete.
+        static void Swap(string fresh)
+        {
+            var added = new List<string>();
+            try
+            {
+                foreach (string rel in Directory.GetFiles(fresh, "*", SearchOption.AllDirectories).Select(f => f.Substring(fresh.Length)).OrderBy(f => f == Exe))
+                {
+                    if (File.Exists(Path.Combine(Home, rel))) Move(Path.Combine(Home, rel), Path.Combine(Old, rel)); else added.Add(rel);
+                    Move(Path.Combine(fresh, rel), Path.Combine(Home, rel));
+                }
+                Process.Start(new ProcessStartInfo(Path.Combine(Home, Exe), "--updated") { UseShellExecute = false, WorkingDirectory = Home });
+            }
+            catch
+            {
+                PutBack();
+                foreach (string rel in added) try { File.Delete(Path.Combine(Home, rel)); } catch { }
+                throw;
+            }
+        }
+        static void PutBack()
+        {
+            if (!Directory.Exists(Old)) return;
+            foreach (string f in Directory.GetFiles(Old, "*", SearchOption.AllDirectories).OrderBy(f => f != Path.Combine(Old, Exe)))
+            {
+                string to = Path.Combine(Home, f.Substring(Old.Length + 1));
+                if (File.Exists(to)) Move(to, Path.Combine(Work, "undone", Guid.NewGuid().ToString("N")));
+                Move(f, to);
+            }
+        }
+        static void Move(string from, string to)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(to));
+            for (int i = 0; ; i++)
+                try { File.Move(from, to); return; }
+                catch { if (i == 9) throw; Thread.Sleep(200); }           // a virus scanner or OneDrive may be looking at it
+        }
+
+        // On start: finish cleaning up after an update, or undo one that was cut off halfway.
+        public static void Tidy()
+        {
+            if (!Directory.Exists(Work)) return;
+            try { if (!File.Exists(Path.Combine(Old, Exe))) PutBack(); } catch { return; }
+            Task.Run(delegate
+            {
+                for (int i = 0; i < 40; i++)                               // the old program stays locked until it has closed
+                    try { Clear(); return; } catch { Thread.Sleep(500); }
+            });
+        }
+        // Empties the work folder, but never throws away files that still have to go back.
+        static void Clear()
+        {
+            if (!Directory.Exists(Work)) return;
+            if (!File.Exists(Path.Combine(Old, Exe))) PutBack();
+            Directory.Delete(Work, true);
+        }
+        // Before quitting: never in the middle of a swap.
+        public static void Close() { lock (gate) closing = true; }
+    }
+
     // ---------------------------------------------------------------- tray icon + scene window
     class Tray : ApplicationContext
     {
@@ -545,19 +743,50 @@ namespace VinylRoom
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         readonly DesktopMouse mouse;
         Process browser; IntPtr hwnd; DateTime launched; bool placed, pointing; int relaunches; Rectangle area;
+        readonly SynchronizationContext ui; Release update; bool updating, updateFailed; DateTime askAt = DateTime.UtcNow.AddSeconds(20);
 
-        public Tray(Settings settings, MediaWatcher media, Server server)
+        public Tray(Settings settings, MediaWatcher media, Server server, bool updated)
         {
             this.settings = settings; this.media = media; this.server = server;
             icon = new NotifyIcon { Icon = LoadIcon(), Text = Title, Visible = true, ContextMenuStrip = new ContextMenuStrip() };
             icon.ContextMenuStrip.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e) { BuildMenu(); e.Cancel = false; };
             BuildMenu();
+            ui = SynchronizationContext.Current;                          // there is one now that the menu exists
             SystemEvents.DisplaySettingsChanged += OnDisplays;
             Launch();
             mouse = new DesktopMouse(OnMouse);
             timer.Interval = 250;
-            timer.Tick += delegate { Tick(); };
+            timer.Tick += delegate { Tick(); if (settings.Updates && DateTime.UtcNow > askAt) AskForUpdate(); };
             timer.Start();
+            if (updated) Say("You now have Vinyl Room " + Updater.Current.ToString(Updater.Current.Build > 0 ? 3 : 2) + ".");
+        }
+
+        void Say(string text) { icon.ShowBalloonTip(8000, Title, text, ToolTipIcon.None); }
+
+        void AskForUpdate()
+        {
+            askAt = DateTime.UtcNow.AddHours(24);
+            Task.Run(() => Updater.Find()).ContinueWith(t => ui.Post(delegate
+            {
+                if (t.Exception != null) { askAt = DateTime.UtcNow.AddHours(1); return; }      // offline, most likely
+                if (updating) return;
+                update = t.Result;
+                if (update == null || settings.Told == update.Name) return;
+                settings.Told = update.Name; settings.Save();
+                Say("Version " + update.Name + " is out. To get it, right-click this icon and choose \"Update to " + update.Name + "\".");
+            }, null));
+        }
+        void InstallUpdate()
+        {
+            if (updating || update == null) return;
+            updating = true;
+            Task.Run(() => Updater.Install(update)).ContinueWith(t => ui.Post(delegate
+            {
+                updating = false;
+                if (t.Exception == null) { Quit(); return; }              // the new version is waiting for this one to close
+                updateFailed = true;
+                Say("The update did not work, so nothing was changed. You can try again, or download it from the menu.");
+            }, null));
         }
 
         void OnDisplays(object s, EventArgs e) { placed = false; }
@@ -566,6 +795,12 @@ namespace VinylRoom
         {
             var m = icon.ContextMenuStrip.Items;
             m.Clear();
+            if (update != null)
+            {
+                m.Add(new ToolStripMenuItem(updating ? "Updating to " + update.Name + "..." : "Update to " + update.Name, null, delegate { InstallUpdate(); }) { Enabled = !updating });
+                if (updateFailed) m.Add("Open the download page", null, delegate { Process.Start(Updater.Page); });
+                m.Add(new ToolStripSeparator());
+            }
             var t = media.Current;
             m.Add(new ToolStripMenuItem(t.Title == "" ? "Nothing playing" : Short(t.Title + " - " + t.Artist)) { Enabled = false });
             m.Add("Play / pause", null, delegate { Run("toggle"); });
@@ -586,6 +821,7 @@ namespace VinylRoom
             m.Add(screens);
             m.Add(Check("Lyrics on the wall", settings.Lyrics, delegate { settings.Lyrics = !settings.Lyrics; settings.Save(); }));
             m.Add(Check("Start with Windows", Autostart, delegate { Autostart = !Autostart; }));
+            m.Add(Check("Look for updates", settings.Updates, delegate { settings.Updates = !settings.Updates; settings.Save(); if (settings.Updates) askAt = DateTime.UtcNow; }));
             m.Add(new ToolStripSeparator());
             m.Add("Quit", null, delegate { Quit(); });
         }
@@ -719,6 +955,7 @@ namespace VinylRoom
         void Restart() { settings.Save(); CloseScene(); Launch(); }
         void Quit()
         {
+            Updater.Close();
             timer.Stop();
             if (mouse != null) mouse.DestroyHandle();
             SystemEvents.DisplaySettingsChanged -= OnDisplays;
