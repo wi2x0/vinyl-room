@@ -37,7 +37,7 @@ Use the buttons on the front of the turntable to change song, pause, or change t
 
 The volume is your computer's own, the same one as the speaker icon near the clock, so it changes everything you hear.
 
-Versions 1.1 and 1.2 changed only Spotify's level. If you used one of those, the first start of 1.3 sets Spotify back to 100 in Windows' volume mixer and lowers your computer's volume to match. Your music stays as loud as it was.
+Versions 1.1 and 1.2 changed only Spotify's level. If you used one of those, the first start of a newer version sets Spotify back to 100 in Windows' volume mixer and lowers your computer's volume to match. Your music stays as loud as it was.
 
 Right-click the record icon near the clock to play, pause, skip, pick a monitor, turn lyrics off, start it with Windows, or quit.
 
@@ -47,7 +47,7 @@ In **Full-screen window** mode you can also click the record to play or pause. K
 
 ## Privacy
 
-The app reads the current song from Windows itself. To find lyrics, it sends the song's title, artist, album and length to [lrclib.net](https://lrclib.net), a free lyrics site.
+The app reads the current song from Windows itself. To find lyrics, it sends the song's title, artist, album and length to [lrclib.net](https://lrclib.net), a free lyrics site. Different people upload timings for the same song there, so the app compares them and uses the timing most of them agree on.
 
 When it starts, and then once a day, it asks GitHub whether there is a newer version. It sends nothing about you or your music, and it never installs anything until you click. To stop it from asking, untick **Look for updates** in the menu. Nothing else leaves your computer.
 
